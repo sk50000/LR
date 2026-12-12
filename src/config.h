@@ -156,7 +156,14 @@ enum OsdMode : uint8_t {
 #define AUTO_RETUNE_COOLDOWN_MS  8000UL
 #define AUTO_LR_COOLDOWN_MS      6000UL
 #define AUTO_LR_RECOVER_MS       20000UL
-#define SPEC_MAX_BINS            68
+#define SPEC_MAX_BINS            528   // 900M-полоса при шаге 0.25 МГц: 521 бин
+// Варианты шага сканирования спектра (в единицах 250 кГц): 0.25 / 0.5 / 1 / 2 / 4 МГц
+#define SPEC_STEP_IDX_COUNT      5
+#define SPEC_STEP_DEFAULT_IDX    2
+static inline uint8_t specStepUnitsFromIdx(uint8_t idx) {
+  static const uint8_t units[SPEC_STEP_IDX_COUNT] = {1, 2, 4, 8, 16};
+  return units[(idx < SPEC_STEP_IDX_COUNT) ? idx : SPEC_STEP_DEFAULT_IDX];
+}
 
 #define AUTO_MODE_BIT_RETUNE     0x01
 #define AUTO_MODE_BIT_ALR_LATCH  0x02
@@ -341,6 +348,7 @@ struct __attribute__((packed)) CtrlPacket {
   uint8_t  syncFreqCnt;
   uint8_t  autoMode;      // AUTO_MODE_BIT_* (Retune, AutoLR, SpecScan)
   uint8_t  osdCfg;        // bits 0..1: osdMode (0..2), bits 2..5: osdSwitchIdx (0..12)
+  uint8_t  specStepIdx;   // шаг сканирования спектра (0..4: 0.25/0.5/1/2/4 МГц)
   uint8_t  rcPayload[22];
   uint32_t txMs;
   uint8_t  actMaskGen;
@@ -380,7 +388,7 @@ static constexpr size_t TELEM_MIC_LEN = offsetof(TelemPacket, mic);
 
 static_assert(sizeof(BindPacket)   == 30, "BindPacket layout changed");
 static_assert(sizeof(FastRcPacket) == 47, "FastRcPacket layout changed");
-static_assert(sizeof(CtrlPacket)   == 61, "CtrlPacket layout changed");
+static_assert(sizeof(CtrlPacket)   == 62, "CtrlPacket layout changed");
 static_assert(sizeof(TelemPacket)  == 33, "TelemPacket layout changed");
 
 struct __attribute__((packed)) CrsfLinkStats {
@@ -432,6 +440,7 @@ extern uint8_t  pendingHopWidthMhz;
 extern uint8_t  syncFreqCnt;
 extern uint8_t  pendingSyncFreqCnt;
 extern bool     specScanEnabled;
+extern uint8_t  specStepIdx;
 extern bool     autoRetuneEnabled;
 extern uint8_t  autoLrMode;
 extern bool     autoLrEngaged;

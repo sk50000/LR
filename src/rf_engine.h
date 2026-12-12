@@ -353,9 +353,9 @@ static constexpr uint8_t OSD_MARGIN_X = 2;
 static int8_t   specNoiseDbm[SPEC_MAX_BINS];
 static int8_t   specLinkDbm[SPEC_MAX_BINS];
 static uint8_t  specBandIdx   = 0xFF;
-static uint8_t  specCount     = 0;
-static uint8_t  specStepHalf  = 4;
-static uint8_t  specCursor    = 0;
+static uint16_t specCount     = 0;
+static uint8_t  specStepU     = 4;      // единицы 250 кГц: 1..16 = 0.25..4 МГц
+static uint16_t specCursor    = 0;
 static uint8_t  specSweeps    = 0;
 static uint16_t specBestHalf  = 0;
 static uint8_t  specRecWidth  = DEFAULT_HOP_WIDTH_MHZ;
@@ -366,35 +366,44 @@ static inline void specInitIfNeeded(uint16_t workHalf) {
   if (bIdx == specBandIdx && specCount > 0) return;
   specBandIdx = bIdx;
   const FreqBand& b = FREQ_BANDS[bIdx];
-  const uint16_t spanHalf = b.maxHalfMhz - b.minHalfMhz;
-  specStepHalf = ((spanHalf / 2u) + 1u <= SPEC_MAX_BINS) ? 2u : 4u;
-  uint16_t cnt = (spanHalf / specStepHalf) + 1u;
-  if (cnt > SPEC_MAX_BINS) cnt = SPEC_MAX_BINS;
-  specCount    = (uint8_t)cnt;
+  const uint32_t spanQ = (uint32_t)(b.maxHalfMhz - b.minHalfMhz) * 2u;  // в единицах 250 кГц
+  uint8_t  stepU = specStepUnitsFromIdx(specStepIdx);
+  uint32_t cnt   = (spanQ / stepU) + 1u;
+  while (cnt > SPEC_MAX_BINS) {   // страховка: шаг удваиваем, пока карта не влезет
+    stepU = (uint8_t)(stepU * 2u);
+    cnt   = (spanQ / stepU) + 1u;
+  }
+  specStepU    = stepU;
+  specCount    = (uint16_t)cnt;
   specCursor   = 0;
   specSweeps   = 0;
   specBestHalf = 0;
   specRecWidth = constrain(fhssWidthMhz, HOP_MIN_WIDTH_MHZ, b.maxHopWidthMhz);
   specBarrage  = false;
-  for (uint8_t i = 0; i < SPEC_MAX_BINS; i++) {
+  for (uint16_t i = 0; i < SPEC_MAX_BINS; i++) {
     specNoiseDbm[i] = -105;
     specLinkDbm[i]  = -110;
   }
 }
 
-static inline uint16_t specBinToHalf(uint8_t bin) {
-  return (uint16_t)(FREQ_BANDS[specBandIdx].minHalfMhz + (uint16_t)bin * specStepHalf);
+// Частота центра бина в кГц (сетка 0.25..4 МГц, недостижимая для целых half-MHz)
+static inline uint32_t specBinToKhz(uint16_t bin) {
+  return (uint32_t)FREQ_BANDS[specBandIdx].minHalfMhz * 500u +
+         (uint32_t)bin * (uint32_t)specStepU * 250u;
 }
 
 static inline int16_t specHalfToBin(uint16_t half) {
   const FreqBand& b = FREQ_BANDS[specBandIdx];
   if (half < b.minHalfMhz || half > b.maxHalfMhz || specCount == 0) return -1;
-  uint16_t idx = (uint16_t)((half - b.minHalfMhz + specStepHalf / 2u) / specStepHalf);
-  if (idx >= specCount) idx = (uint16_t)(specCount - 1u);
+  const uint32_t stepK = (uint32_t)specStepU * 250u;
+  const uint32_t baseK = (uint32_t)b.minHalfMhz * 500u;
+  const uint32_t khz   = (uint32_t)half * 500u;
+  uint32_t idx = (khz - baseK + stepK / 2u) / stepK;
+  if (idx >= specCount) idx = (uint32_t)specCount - 1u;
   return (int16_t)idx;
 }
 
-static inline void specRecordSample(uint8_t bin, float rssiDbm) {
+static inline void specRecordSample(uint16_t bin, float rssiDbm) {
   if (bin >= specCount) return;
   int r = constrain((int)rssiDbm, -115, 0);
   int prev = specNoiseDbm[bin];
@@ -409,13 +418,14 @@ static inline void specNoteRxPacket(uint16_t halfMhz, float pktRssi) {
   specLinkDbm[b] = (int8_t)constrain((int)pktRssi, -110, 0);
 }
 
-static inline int8_t specEffectiveNoiseDbm(uint8_t bin, const HopGrid& g, const uint8_t afhScore[HOP_MAX_CHANNELS]) {
+static inline int8_t specEffectiveNoiseDbm(uint16_t bin, const HopGrid& g, const uint8_t afhScore[HOP_MAX_CHANNELS]) {
   int8_t v = specNoiseDbm[bin];
-  const uint16_t bh = specBinToHalf(bin);
+  const uint32_t bh = specBinToKhz(bin);
+  const uint32_t halfStepK = (uint32_t)specStepU * 125u;   // половина шага в кГц
   for (uint8_t i = 0; i < g.n; i++) {
-    int diff = (int)g.half[i] - (int)bh;
-    if (diff < 0) diff = -diff;
-    if (diff <= (int)(specStepHalf / 2u) && afhScore[i] < AFH_BLOCK_THRESHOLD) {
+    const uint32_t gh   = (uint32_t)g.half[i] * 500u;
+    const uint32_t diff = (gh > bh) ? (gh - bh) : (bh - gh);
+    if (diff <= halfStepK && afhScore[i] < AFH_BLOCK_THRESHOLD) {
       int pen = -35 - ((int)afhScore[i]);
       if (v < pen) v = (int8_t)constrain(pen, -85, -35);
     }
@@ -430,25 +440,26 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
   HopGrid g = buildHopGrid(workHalf, fhssWidthMhz);
 
   int minDbm = 0;
-  uint8_t noisyBins = 0;
-  int8_t eff[SPEC_MAX_BINS];
-  for (uint8_t i = 0; i < specCount; i++) {
+  uint16_t noisyBins = 0;
+  static int8_t eff[SPEC_MAX_BINS];
+  const uint32_t stepK = (uint32_t)specStepU * 250u;
+  for (uint16_t i = 0; i < specCount; i++) {
     eff[i] = specEffectiveNoiseDbm(i, g, afhScore);
     if (i == 0 || eff[i] < minDbm) minDbm = eff[i];
     if (eff[i] > -78) noisyBins++;
   }
   const int cleanThr = max(minDbm + 10, -86);
   const uint8_t coreMhz = (band.maxHopWidthMhz < 8) ? band.maxHopWidthMhz : 8;
-  uint8_t coreBins = (uint8_t)((coreMhz * 2u) / specStepHalf + 1u);
+  uint16_t coreBins = (uint16_t)((coreMhz * 2000u) / stepK + 1u);
   if (coreBins > specCount) coreBins = specCount;
   if (coreBins < 2) coreBins = 2;
 
   int bestMetric = 100000;
-  uint8_t bestStart = 0;
+  uint16_t bestStart = 0;
   int bestAvg = 0;
-  for (uint8_t s = 0; s + coreBins <= specCount; s++) {
+  for (uint16_t s = 0; s + coreBins <= specCount; s++) {
     int sum = 0, pk = -128;
-    for (uint8_t k = 0; k < coreBins; k++) {
+    for (uint16_t k = 0; k < coreBins; k++) {
       int v = eff[s + k];
       sum += v;
       if (v > pk) pk = v;
@@ -462,9 +473,9 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
     }
   }
 
-  uint8_t lo = bestStart;
-  uint8_t hi = (uint8_t)(bestStart + coreBins - 1u);
-  const uint8_t maxBins = (uint8_t)((band.maxHopWidthMhz * 2u) / specStepHalf + 1u);
+  uint16_t lo = bestStart;
+  uint16_t hi = (uint16_t)(bestStart + coreBins - 1u);
+  const uint16_t maxBins = (uint16_t)((band.maxHopWidthMhz * 2000u) / stepK + 1u);
   while ((hi - lo + 1u) < maxBins) {
     bool canLo = (lo > 0) && (eff[lo - 1] <= cleanThr);
     bool canHi = (hi + 1u < specCount) && (eff[hi + 1] <= cleanThr);
@@ -474,8 +485,8 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
     if ((hi - lo + 1u) >= maxBins) break;
   }
 
-  const uint16_t loHalf = specBinToHalf(lo);
-  const uint16_t hiHalf = specBinToHalf(hi);
+  const uint16_t loHalf = (uint16_t)(specBinToKhz(lo) / 500u);
+  const uint16_t hiHalf = (uint16_t)(specBinToKhz(hi) / 500u);
   uint16_t centerHalf = (uint16_t)(((loHalf + hiHalf) / 2u) & ~1u);
   centerHalf = constrain(centerHalf, band.minHalfMhz, band.maxHalfMhz);
   uint8_t recW = (uint8_t)((hiHalf - loHalf) / 2u);
@@ -484,7 +495,7 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
 
   specBestHalf = centerHalf;
   specRecWidth = recW;
-  specBarrage  = ((uint16_t)noisyBins * 100u >= (uint16_t)specCount * 65u) || (bestAvg > -78);
+  specBarrage  = ((uint32_t)noisyBins * 100u >= (uint32_t)specCount * 65u) || (bestAvg > -78);
 }
 
 // Вывод строки с отступом слева OSD_MARGIN_X и выравниванием по ширине блока
@@ -566,7 +577,7 @@ static inline void osdDrawMode2(uint8_t osdFlags, uint8_t rxAutoMode, const uint
   if (!(rxAutoMode & AUTO_MODE_BIT_SCAN)) {
     snprintf(raw, sizeof(raw), "%u-%uM [OFF]", bMin, bMax);
   } else if (specBestHalf == 0) {
-    snprintf(raw, sizeof(raw), "SCAN %2u/%2u LQ:%u", specCursor, specCount, currentLq);
+    snprintf(raw, sizeof(raw), "SCAN %3u/%3u LQ:%u", (unsigned)specCursor, (unsigned)specCount, currentLq);
   } else {
     snprintf(raw, sizeof(raw), "BST:%5.1fM R:%2uM", specBestHalf * 0.5f, specRecWidth);
   }
@@ -579,11 +590,11 @@ static inline void osdDrawMode2(uint8_t osdFlags, uint8_t rxAutoMode, const uint
   int peakDbm = -120;
 
   for (uint8_t c = 0; c < COLS; c++) {
-    uint8_t b0 = (uint8_t)(((uint16_t)c * specCount) / COLS);
-    uint8_t b1 = (uint8_t)(((uint16_t)(c + 1u) * specCount) / COLS);
-    if (b1 <= b0) b1 = (uint8_t)(b0 + 1u);
+    uint16_t b0 = (uint16_t)(((uint32_t)c * specCount) / COLS);
+    uint16_t b1 = (uint16_t)(((uint32_t)(c + 1u) * specCount) / COLS);
+    if (b1 <= b0) b1 = (uint16_t)(b0 + 1u);
     int pk = -115;
-    for (uint8_t b = b0; b < b1 && b < specCount; b++) {
+    for (uint16_t b = b0; b < b1 && b < specCount; b++) {
       int vn = specEffectiveNoiseDbm(b, g, afhScore);
       int vl = specLinkDbm[b];
       int v  = (vl > vn) ? vl : vn;

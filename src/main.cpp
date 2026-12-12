@@ -39,6 +39,7 @@ uint8_t  pendingHopWidthMhz   = DEFAULT_HOP_WIDTH_MHZ;
 uint8_t  syncFreqCnt          = DEFAULT_SYNC_FREQ_CNT;
 uint8_t  pendingSyncFreqCnt   = DEFAULT_SYNC_FREQ_CNT;
 bool     specScanEnabled      = true;
+uint8_t  specStepIdx          = SPEC_STEP_DEFAULT_IDX;   // шаг спектра: 0=0.25 .. 4=4 МГц
 bool     autoRetuneEnabled    = false;
 uint8_t  autoLrMode           = AUTO_LR_OFF;
 bool     autoLrEngaged        = false;
@@ -388,10 +389,10 @@ static void specProbeStep(uint16_t restoreHalf, uint8_t points) {
   specInitIfNeeded(workFreqHalfMhz);
   if (specCount == 0) return;
   for (uint8_t k = 0; k < points; k++) {
-    const uint16_t pHalf = specBinToHalf(specCursor);
+    const uint32_t pHz = specBinToKhz(specCursor) * 1000UL;
     radio.standby();
-    if (radio.setFrequency(halfMhzToHz(pHalf)) == RADIOLIB_ERR_NONE) {
-      currentFreqHalfMhz = pHalf;
+    if (radio.setFrequency(pHz) == RADIOLIB_ERR_NONE) {
+      currentFreqHalfMhz = (uint16_t)(pHz / 500000UL);
       if (radio.startReceive() == RADIOLIB_ERR_NONE) {
         delayMicroseconds(350);
         specRecordSample(specCursor, readInstantRssiDbm());
@@ -421,6 +422,7 @@ void saveSettingsToNvs() {
   nvsPrefs.putUChar("fhss",   fhssWidthMhz);
   nvsPrefs.putUChar("sync",   syncFreqCnt);
   nvsPrefs.putUChar("sScan",  specScanEnabled ? 1 : 0);
+  nvsPrefs.putUChar("spSt",   specStepIdx);
   nvsPrefs.putUChar("autoRt", autoRetuneEnabled ? 1 : 0);
   nvsPrefs.putUChar("autoLr", autoLrMode);
   nvsPrefs.putUChar("osdMd",  osdModeCfg);
@@ -445,6 +447,7 @@ void loadSettingsFromNvs() {
   syncFreqCnt         = constrain(nvsPrefs.getUChar("sync", DEFAULT_SYNC_FREQ_CNT), SYNC_FREQ_MIN, SYNC_FREQ_MAX);
   pendingSyncFreqCnt  = syncFreqCnt;
   specScanEnabled     = (nvsPrefs.getUChar("sScan", 1) != 0);
+  specStepIdx         = constrain(nvsPrefs.getUChar("spSt", SPEC_STEP_DEFAULT_IDX), 0, SPEC_STEP_IDX_COUNT - 1);
   autoRetuneEnabled   = (nvsPrefs.getUChar("autoRt", 0) != 0);
   autoLrMode          = constrain(nvsPrefs.getUChar("autoLr", AUTO_LR_OFF), AUTO_LR_OFF, AUTO_LR_BACK);
   uint8_t defOsd      = nvsPrefs.isKey("osdEn") ? (nvsPrefs.getUChar("osdEn", 1) ? OSD_MODE_1 : OSD_MODE_OFF) : OSD_MODE_1;
@@ -617,6 +620,7 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
     pkt.syncFreqCnt  = packSyncWithTlq(sCnt, txTelemLq);
     pkt.autoMode     = packAutoModeWithTlq(txTelemLq);
     pkt.osdCfg       = packOsdCfgByte();
+    pkt.specStepIdx  = specStepIdx;
     pkt.txMs         = (uint32_t)now;
     memcpy(pkt.rcPayload, rcChannelsPacked, 22);
     pkt.actMaskGen   = txActiveGen;
@@ -1059,6 +1063,11 @@ void handleRxPacketIrq() {
       osdModeCfg = newOsdM;
       auxCfgChanged = true;
     }
+    if (pkt.specStepIdx < SPEC_STEP_IDX_COUNT && pkt.specStepIdx != specStepIdx) {
+      specStepIdx   = pkt.specStepIdx;
+      specBandIdx   = 0xFF;   // перестроить карту спектра с новым шагом
+      auxCfgChanged = true;
+    }
 
     memcpy(rcChannelsPacked, pkt.rcPayload, 22);
     rxActiveOsdMode = (osdSwitchIdx == 0)
@@ -1290,11 +1299,15 @@ void updateRxRadioLoop() {
       return;
     }
 
+    // Зонд спектра: чётный хоп (TX молчит после REV_WINDOW_START_MS), фаза ПОСЛЕ окна
+    // телеметрии [REV_SEND_OFFSET, +REV_SEND_WINDOW) и до конца хопа (guard HOP_END_GUARD_MS).
+    // Хопы с отправленной телеметрией НЕ пропускаются — зонд просто идёт позже окна.
     if (specScanEnabled && currentRfProfile == PROF_FAST &&
-        (hopSeq & 1u) == 0 && phase >= 224UL && phase < 236UL &&
-        !rxTelemInFlight && rxTelemSentHop != hopSeq && specProbedHop != hopSeq) {
+        (hopSeq & 1u) == 0 &&
+        phase >= (REV_SEND_OFFSET_MS + REV_SEND_WINDOW_MS + 1UL) && phase < 239UL &&
+        !rxTelemInFlight && specProbedHop != hopSeq) {
       specProbedHop = hopSeq;
-      specProbeStep(hopHalf, (rxActiveOsdMode == OSD_MODE_2) ? 3 : 2);
+      specProbeStep(hopHalf, (rxActiveOsdMode == OSD_MODE_2) ? 8 : 4);
       return;
     }
   } else {
@@ -1303,7 +1316,7 @@ void updateRxRadioLoop() {
     // Когда связь не установлена, но открыт сканер OSD2 и включён Spec Scan — сканируем полосу напрямую!
     if (specScanEnabled && rxActiveOsdMode == OSD_MODE_2 && (now - lastUnlinkProbeMs >= 90UL)) {
       lastUnlinkProbeMs = now;
-      specProbeStep(currentFreqHalfMhz, 4);
+      specProbeStep(currentFreqHalfMhz, 8);
     }
   }
 
