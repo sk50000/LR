@@ -1098,6 +1098,24 @@ static int32_t rxHsFromTxStamp(uint32_t txMs, unsigned long now, size_t len) {
   return (int32_t)(txMs - (uint32_t)now) + (int32_t)toAms;
 }
 
+// Опережающая перестройка канала: RX уходит на частоту следующего хопа за
+// HOP_RETUNE_LEAD_MS до границы, чтобы к моменту перехода TX уже был готов и
+// не пропускал пакеты, начавшиеся сразу после границы хопа
+static constexpr uint32_t HOP_RETUNE_LEAD_MS = 8;
+
+// Отладочный лог отказов приёма (uid/MIC/неизвестный пакет): первые 20 событий.
+// По нему видно, чужая это ссылка (несовпадение uid/session) или свои пакеты
+// не расшифровываются (рассинхрон сессии/ключа, помехи, перегрузка входа)
+static uint8_t rxDbgRejectsLeft = 20;
+static void rxLogReject(uint8_t kind, size_t len, uint32_t uid, uint32_t session,
+                        uint32_t ctr, float rssi) {
+  if (rxDbgRejectsLeft == 0) return;
+  rxDbgRejectsLeft--;
+  Serial.printf("[RX DBG] REJ kind=%u len=%u uid=%08lX ses=%08lX ctr=%lu rssi=%.1f\n",
+                (unsigned)kind, (unsigned)len, (unsigned long)uid, (unsigned long)session,
+                (unsigned long)ctr, rssi);
+}
+
 void handleRxPacketIrq() {
   unsigned long now = millis();
   rxIrqCount++;
@@ -1133,12 +1151,14 @@ void handleRxPacketIrq() {
     memcpy(&pkt, raw, sizeof(pkt));
     if (pkt.uid != bindUid) {
       rxUidErrors++;
+      rxLogReject(kind, len, pkt.uid, pkt.session, pkt.pktCtr, pktRssi);
       resumeRx();
       return;
     }
     if (!verifyPacketTag(raw, BIND_ENC_OFF, BIND_ENC_LEN, BIND_MIC_LEN,
                          pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL)) {
       rxMicErrors++;
+      rxLogReject(kind, len, pkt.uid, pkt.session, pkt.pktCtr, pktRssi);
       resumeRx();
       return;
     }
@@ -1189,12 +1209,14 @@ void handleRxPacketIrq() {
     memcpy(&pkt, raw, sizeof(pkt));
     if (pkt.uid != bindUid) {
       rxUidErrors++;
+      rxLogReject(kind, len, pkt.uid, pkt.session, pkt.pktCtr, pktRssi);
       resumeRx();
       return;
     }
     if (!verifyPacketTag(raw, CTRL_ENC_OFF, CTRL_ENC_LEN, CTRL_MIC_LEN,
                          pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL)) {
       rxMicErrors++;
+      rxLogReject(kind, len, pkt.uid, pkt.session, pkt.pktCtr, pktRssi);
       if (rxSyncLocked) afhRateHalf(currentFreqHalfMhz, -35);   // ошибка подписи: резко снижаем канал
       telemFlags |= THREAT_SPOOF;
       resumeRx();
@@ -1257,12 +1279,14 @@ void handleRxPacketIrq() {
     memcpy(&pkt, raw, sizeof(pkt));
     if (pkt.uid != bindUid) {
       rxUidErrors++;
+      rxLogReject(kind, len, pkt.uid, pkt.session, pkt.pktCtr, pktRssi);
       resumeRx();
       return;
     }
     if (!verifyPacketTag(raw, FAST_ENC_OFF, FAST_ENC_LEN, FAST_MIC_LEN,
                          pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL)) {
       rxMicErrors++;
+      rxLogReject(kind, len, pkt.uid, pkt.session, pkt.pktCtr, pktRssi);
       if (rxSyncLocked) afhRateHalf(currentFreqHalfMhz, -35);
       telemFlags |= THREAT_SPOOF;
       resumeRx();
@@ -1282,6 +1306,7 @@ void handleRxPacketIrq() {
     hopTimeValid = true;
   } else {
     rxUidErrors++;
+    rxLogReject(kind, len, 0, 0, 0, pktRssi);
     resumeRx();
     return;
   }
@@ -1389,7 +1414,18 @@ void updateRxRadioLoop() {
     }
 
     const uint16_t hopHalf = selectHopHalf(hopSeq, workFreqHalfMhz, fhssWidthMhz, afhActiveMask);
-    if (hopHalf != currentFreqHalfMhz) {
+    // Опережающая перестройка: за HOP_RETUNE_LEAD_MS до границы хопа RX уже занимает
+    // канал следующего хопа, поэтому пакеты его начала не теряются на перестройке
+    const uint32_t phaseMs = txNowMs % HOP_PERIOD_MS;
+    if (phaseMs + HOP_RETUNE_LEAD_MS >= HOP_PERIOD_MS) {
+      const uint16_t nextHalf = selectHopHalf(hopSeq + 1, workFreqHalfMhz, fhssWidthMhz, afhActiveMask);
+      if (nextHalf != currentFreqHalfMhz && nextHalf != hopHalf) {
+        radio.standby();
+        currentFreqHalfMhz = 0;
+        setRadioFreqHalfMhz(nextHalf);
+        restartRx();
+      }
+    } else if (hopHalf != currentFreqHalfMhz) {
       radio.standby();
       currentFreqHalfMhz = 0;
       setRadioFreqHalfMhz(hopHalf);
