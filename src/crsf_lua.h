@@ -1,5 +1,5 @@
-#pragma once
-// crsf_lua.h — CRSF UART, телеметрия LinkStats для FC и Lua-меню EdgeTX/ELRS (13 параметров)
+﻿#pragma once
+// crsf_lua.h — CRSF UART, телеметрия LinkStats для FC и Lua-меню EdgeTX/ELRS (14 параметров)
 
 #include "config.h"
 
@@ -135,7 +135,7 @@ static inline void sendCrsfDeviceInfo() {
   const char* magic = "ELRS";
   memcpy(&buf[idx], magic, 4); idx += 4;
   memset(&buf[idx], 0, 8);     idx += 8;
-  buf[idx++] = 13; // 13 параметров в Lua-меню
+  buf[idx++] = 14; // 14 параметров в Lua-меню (14 = Spec Step 0.25/0.5/1/2/4 МГц)
   buf[idx++] = 0;
   sendCrsfFrameToRadio(CRSF_TYPE_DEVICE_INFO, buf, idx);
 }
@@ -289,6 +289,17 @@ static inline void sendCrsfParamEntry(uint8_t paramId) {
       buf[idx++] = 0; buf[idx++] = OSD_SW_MAX_IDX; buf[idx++] = 0;
       appendStr("");
       break;
+    case 14: { // Шаг сканирования спектра OSD2: 0.25 / 0.5 / 1 / 2 / 4 МГц
+      buf[idx++] = CRSF_PARAM_TEXT_SEL;
+      appendStr("Spec Step");
+      appendStr("0.25;0.5;1;2;4");
+      buf[idx++] = (specStepIdx < SPEC_STEP_IDX_COUNT) ? specStepIdx : (uint8_t)SPEC_STEP_DEFAULT_IDX;
+      buf[idx++] = 0;
+      buf[idx++] = (uint8_t)(SPEC_STEP_IDX_COUNT - 1);
+      buf[idx++] = (uint8_t)SPEC_STEP_DEFAULT_IDX;
+      appendStr("MHz");
+      break;
+    }
     default:
       return;
   }
@@ -404,6 +415,14 @@ static inline void handleTxParamWrite(uint8_t paramId, uint16_t val) {
       if (osdSwitchIdx == 0) Serial.println("[TX CFG] OSD Switch: Off");
       else Serial.printf("[TX CFG] OSD Switch: CH%u\n", (unsigned)(osdSwitchIdx + 4));
       break;
+    case 14: { // Шаг сканирования спектра: TX сохраняет и рассылает RX в поле CTRL specStepIdx
+      specStepIdx = (uint8_t)constrain((int)val, 0, (int)(SPEC_STEP_IDX_COUNT - 1));
+      saveSettingsToNvs();
+      cmdSyncRepeats = 4;
+      static const char* const stepNames[SPEC_STEP_IDX_COUNT] = {"0.25", "0.5", "1", "2", "4"};
+      Serial.printf("[TX CFG] Spec Step: %s MHz\n", stepNames[specStepIdx]);
+      break;
+    }
   }
   sendCrsfParamEntry(paramId);
   if (refreshFreqEntry) {
