@@ -129,6 +129,10 @@ uint8_t       txTelemLq        = 0;
 unsigned long lastTelemMs      = 0;
 unsigned long lastTelemDecayMs = 0;
 unsigned long txListenStartMs  = 0;
+uint32_t      txTelemAnyCnt    = 0;   // приём IRQ в окне телеметрии (пакет любой длины)
+uint32_t      txTelemLenErr    = 0;   // длина != sizeof(TelemPacket)
+uint32_t      txTelemMicErr    = 0;   // uid/MIC/заголовок не прошли
+uint32_t      txTelemStaleCnt  = 0;   // пакет не «свежий» (сессия/счётчик)
 
 unsigned long lastAutoRetuneMs = 0;
 unsigned long lastAutoLrMs     = 0;
@@ -184,6 +188,8 @@ static bool     telemPending      = false;
 static uint32_t rxTelemCtr        = 0;
 static bool     rxTelemInFlight   = false;
 static unsigned long rxTelemStartMs = 0;
+static uint32_t rxTelemSentCnt    = 0;
+static uint32_t rxTelemFailCnt    = 0;
 static int8_t   rxAppliedTelemDbm = 127;
 static uint32_t rxLastHopSeq      = 0xFFFFFFFFu;
 static uint16_t rxPrevHopHalf     = 0;
@@ -383,6 +389,7 @@ static void sendTelemNow(uint32_t txHopSeq) {
   }
   irqFlag = false;
   if (radio.startTransmit(raw, sizeof(raw)) == RADIOLIB_ERR_NONE) {
+    rxTelemSentCnt++;
     rxTelemInFlight = true;
     rxTelemStartMs  = millis();
     rxTelemSentHop  = txHopSeq;
@@ -390,6 +397,7 @@ static void sendTelemNow(uint32_t txHopSeq) {
     pktSinceTelem   = 0;
     telemFlags     &= (uint8_t)~(THREAT_SPOOF | THREAT_LOW_SNR);
   } else {
+    rxTelemFailCnt++;
     restartRx();
   }
 }
@@ -759,6 +767,7 @@ bool handleTxTelemetryPacket() {
 
   bool gotValid = false;
   size_t len = radio.getPacketLength();
+  txTelemAnyCnt++;
   if (len == sizeof(TelemPacket)) {
     uint8_t raw[sizeof(TelemPacket)];
     if (radio.readData(raw, len) == RADIOLIB_ERR_NONE) {
@@ -802,9 +811,15 @@ bool handleTxTelemetryPacket() {
           }
 
           evaluateTxAutoAdapt(tp, now);
+        } else {
+          txTelemStaleCnt++;
         }
+      } else {
+        txTelemMicErr++;
       }
     }
+  } else {
+    txTelemLenErr++;
   }
   if (gotValid) {
     radio.standby();
@@ -1599,11 +1614,13 @@ void loop() {
     lastStatsMs = now;
     if (serialCanPrintLine()) {
       const uint8_t effOsd = evalOsdModeFromRc(rcChannelsPacked, osdSwitchIdx, osdModeCfg);
-      Serial.printf("[TX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | BEST:%.1f/%uM | OSD:%u | Ctr:%lu TLM:%lu(%u%%) | Pwr:%ddBm | OK:%lu TO:%lu\n",
+      Serial.printf("[TX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | BEST:%.1f/%uM | OSD:%u | Ctr:%lu TLM:%lu(%u%%) TxA:%lu L:%lu M:%lu S:%lu | Pwr:%ddBm | OK:%lu TO:%lu\n",
                     txBindMode ? " BIND" : "", profileName(currentRfProfile), currentFreqHalfMhz * 0.5f,
                     fhssWidthMhz, syncFreqCnt, txActiveMask, txActiveGen,
                     txLastBestHalf * 0.5f, txLastRecWidth, effOsd,
                     (unsigned long)txPktCtr, (unsigned long)txTelemCnt, txTelemLq,
+                    (unsigned long)txTelemAnyCnt, (unsigned long)txTelemLenErr,
+                    (unsigned long)txTelemMicErr, (unsigned long)txTelemStaleCnt,
                     clampChipPowerForBand(currentChipDbm),
                     (unsigned long)txOkCount, (unsigned long)txTimeoutCnt);
     }
@@ -1675,10 +1692,12 @@ void loop() {
 
     if (serialCanPrintLine()) {
       float instRssi = radioOk ? readInstantRssiDbm() : -127.0f;
-      Serial.printf("[RX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | LQ:%u%% TLQ:%u%% | BEST:%.1f/%uM | OSD:%u | RSSI:%d Inst:%d SNR:%.1f | CRC:%lu Gp:%u/%u\n",
+      Serial.printf("[RX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | LQ:%u%% TLQ:%u%% TSnt:%lu/%lu | BEST:%.1f/%uM | OSD:%u | RSSI:%d Inst:%d SNR:%.1f | CRC:%lu Gp:%u/%u\n",
                     rxBindMode ? " BIND" : "", profileName(currentRfProfile), currentFreqHalfMhz * 0.5f,
                     fhssWidthMhz, syncFreqCnt, afhActiveMask, afhActiveGen,
-                    currentLq, rxTelemLq, specBestHalf * 0.5f, specRecWidth, rxActiveOsdMode,
+                    currentLq, rxTelemLq,
+                    (unsigned long)rxTelemSentCnt, (unsigned long)rxTelemFailCnt,
+                    specBestHalf * 0.5f, specRecWidth, rxActiveOsdMode,
                     (int)lastRssi, (int)instRssi, lastSnr,
                     (unsigned long)rxCrcErrors, (unsigned)rxPktGaps, (unsigned)rxGapEvents);
     }
