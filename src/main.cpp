@@ -1541,6 +1541,9 @@ void setup() {
   for (uint8_t i = 0; i < HOP_MAX_CHANNELS; i++) afhScore[i] = 100;
   specInitIfNeeded(workFreqHalfMhz);
   lastRehabMs = millis();
+  // Счётчик телеметрии сеется случайным: после перезагрузки RX без TX его откат к нулю
+  // TX счёл бы пакет устаревшим реплеем и молчал, пока счётчик RX не догонит старый (часы)
+  rxTelemCtr = esp_random() & 0x7FFFFFFFu; // < 2^31: сверка свежести на TX знаковая
   osdInit();
 #else
   lastTelemMs      = millis();
