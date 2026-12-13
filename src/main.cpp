@@ -218,11 +218,20 @@ void applyRfProfile(RfProfile prof) {
   currentRfProfile = prof;
 }
 
-bool setRadioFreqHalfMhz(uint16_t halfMhz) {
+bool setRadioFreqHalfMhz(uint16_t halfMhz, bool skipCal = false) {
   if (halfMhz < MIN_FREQ_HALF_MHZ || halfMhz > MAX_FREQ_HALF_MHZ) return false;
   if (halfMhz == currentFreqHalfMhz) return true;
   const bool prevHf = isHfFreqHalfMhz(currentFreqHalfMhz);
-  int st = radio.setFrequency(halfMhzToHz(halfMhz));
+  int st = radio.setFrequency(halfMhzToHz(halfMhz), skipCal);
+  if (st == RADIOLIB_ERR_FRONTEND_CALIBRATION_FAILED) {
+    // Калибровка фронтенда LR2021 срывается при сильном сигнале (насыщение RSSI) —
+    // повторяем без калибровки, чтобы не оставаться глухим на старой частоте
+    st = radio.setFrequency(halfMhzToHz(halfMhz), true);
+    if (st == RADIOLIB_ERR_NONE && serialCanPrintLine()) {
+      Serial.printf("[RADIO] Калибровка срвалась (%.1f МГц) — частота выставлена без калибровки\n",
+                    halfMhz * 0.5f);
+    }
+  }
   if (st == RADIOLIB_ERR_NONE) {
     currentFreqHalfMhz = halfMhz;
 #if !IS_TX_NODE
@@ -391,7 +400,9 @@ static void specProbeStep(uint16_t restoreHalf, uint8_t points) {
   for (uint8_t k = 0; k < points; k++) {
     const uint32_t pHz = specBinToKhz(specCursor) * 1000UL;
     radio.standby();
-    if (radio.setFrequency(pHz) == RADIOLIB_ERR_NONE) {
+    // Зонд прыгает по всей полосе (включая переход сетки через край = десятки МГц):
+    // калибровку не запускаем — при сильном сигнале она срывается и глушит RX на ~100 мс
+    if (radio.setFrequency(pHz, true) == RADIOLIB_ERR_NONE) {
       currentFreqHalfMhz = (uint16_t)(pHz / 500000UL);
       if (radio.startReceive() == RADIOLIB_ERR_NONE) {
         delayMicroseconds(350);
@@ -407,7 +418,7 @@ static void specProbeStep(uint16_t restoreHalf, uint8_t points) {
   specRecomputeBest(workFreqHalfMhz, afhScore);
   radio.standby();
   currentFreqHalfMhz = 0;
-  setRadioFreqHalfMhz(restoreHalf);
+  setRadioFreqHalfMhz(restoreHalf, true); // возврат на сетку без калибровки — быстрый и устойчивый
   restartRx();
 }
 #endif
