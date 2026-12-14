@@ -1,5 +1,5 @@
-﻿#pragma once
-// crsf_lua.h — CRSF UART, телеметрия LinkStats для FC и Lua-меню EdgeTX/ELRS (14 параметров)
+#pragma once
+// crsf_lua.h — CRSF UART, телеметрия LinkStats для FC и Lua-меню EdgeTX/ELRS (16 параметров)
 
 #include "config.h"
 
@@ -128,20 +128,27 @@ static inline void sendCrsfDeviceInfo() {
   buf[idx++] = CRSF_ADDR_RADIO;
   buf[idx++] = CRSF_ADDR_TX_MOD;
   char devName[24];
-  snprintf(devName, sizeof(devName), "KB v%s%s", FW_VERSION_STR, txBindMode ? " BIND" : "");
+  snprintf(devName, sizeof(devName), "KB_TOPAZ%s", txBindMode ? " BIND" : "");
   size_t nLen = strlen(devName) + 1;
   memcpy(&buf[idx], devName, nLen);
   idx += nLen;
   const char* magic = "ELRS";
   memcpy(&buf[idx], magic, 4); idx += 4;
   memset(&buf[idx], 0, 8);     idx += 8;
-  buf[idx++] = 14; // 14 параметров в Lua-меню (14 = Spec Step 0.25/0.5/1/2/4 МГц)
+  buf[idx++] = 17; // 17 параметров в Lua-меню (1..14 + Phr Char + Phrase Set + Prof Sw Ch)
   buf[idx++] = 0;
   sendCrsfFrameToRadio(CRSF_TYPE_DEVICE_INFO, buf, idx);
 }
 
+// Редактор BIND-фразы (черновик живёт в RAM TX; в NVS попадает только после
+// успешной миграции: RX подтвердил -> оба узла переключились на хопе commitHop)
+static const char PHRASE_CHARSET[] =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static char    s_phraseDraft[BIND_PHRASE_LEN] = "";
+static uint8_t s_phraseDraftLen = 0;
+
 static inline void sendCrsfParamEntry(uint8_t paramId) {
-  uint8_t buf[60];
+  uint8_t buf[96];
   uint8_t idx = 0;
   buf[idx++] = CRSF_ADDR_RADIO;
   buf[idx++] = CRSF_ADDR_TX_MOD;
@@ -300,6 +307,37 @@ static inline void sendCrsfParamEntry(uint8_t paramId) {
       appendStr("MHz");
       break;
     }
+    case 15: // Поштучный ввод фразы: 0..63 — символ, 64 — DEL, 65 — CLEAR
+      buf[idx++] = CRSF_PARAM_UINT8;
+      appendStr("Phr Char");
+      buf[idx++] = s_phraseDraftLen;
+      buf[idx++] = 0; buf[idx++] = 65; buf[idx++] = 0;
+      appendStr("");
+      break;
+    case 16: { // Команда «Применить»: миграция фразы TX->RX по живому каналу
+      // Семантика COMMAND как у «Bind» (param 6): 0 = свободно, 2 = выполняется.
+      // Значение 1 скрипт ELRS принимает за «уже идёт» и висит в «установке».
+      char st[BIND_PHRASE_LEN + 10];
+      if (txPhraseMigActive)          snprintf(st, sizeof(st), "Sending...");
+      else if (s_phraseDraftLen == 0) snprintf(st, sizeof(st), "(empty)");
+      else if (s_phraseDraftLen < PHRASE_MIN_LEN)
+        snprintf(st, sizeof(st), "%s (short)", s_phraseDraft);
+      else                            snprintf(st, sizeof(st), "%s", s_phraseDraft);
+      buf[idx++] = CRSF_PARAM_COMMAND;
+      appendStr("Phrase Set");
+      buf[idx++] = txPhraseMigActive ? 2 : 0;
+      buf[idx++] = 50;
+      appendStr(st);
+      break;
+    }
+    case 17: // Тумблер профиля РЧ: Off или CH5..CH16 (3 позиции: F55 / LR / Auto)
+      buf[idx++] = CRSF_PARAM_TEXT_SEL;
+      appendStr("Prof Sw Ch");
+      appendStr("Off;5;6;7;8;9;10;11;12;13;14;15;16");
+      buf[idx++] = (profSwIdx <= OSD_SW_MAX_IDX) ? profSwIdx : 0;
+      buf[idx++] = 0; buf[idx++] = OSD_SW_MAX_IDX; buf[idx++] = 0;
+      appendStr("");
+      break;
     default:
       return;
   }
@@ -423,6 +461,38 @@ static inline void handleTxParamWrite(uint8_t paramId, uint16_t val) {
       Serial.printf("[TX CFG] Spec Step: %s MHz\n", stepNames[specStepIdx]);
       break;
     }
+    case 15: // Поштучный редактор BIND-фразы
+      if (val == 64) {           // DEL — удалить последний символ
+        if (s_phraseDraftLen > 0) s_phraseDraft[--s_phraseDraftLen] = '\0';
+      } else if (val == 65) {    // CLEAR — очистить черновик
+        s_phraseDraft[0] = '\0';
+        s_phraseDraftLen = 0;
+      } else if (val < 64 && s_phraseDraftLen < BIND_PHRASE_LEN - 1) {
+        s_phraseDraft[s_phraseDraftLen++] = PHRASE_CHARSET[val];
+        s_phraseDraft[s_phraseDraftLen] = '\0';
+      }
+      break;
+    case 17: // Выбор канала тумблера профиля РЧ
+      profSwIdx      = (uint8_t)constrain((int)val, 0, (int)OSD_SW_MAX_IDX);
+      saveSettingsToNvs();
+      cmdSyncRepeats = 4;
+      txLastProfSwPos = 0xFF; // переприменить профиль уже на новом канале
+      if (profSwIdx == 0) Serial.println("[TX CFG] Prof Switch: Off");
+      else Serial.printf("[TX CFG] Prof Switch: CH%u\n", (unsigned)(profSwIdx + 4));
+      break;
+    case 16: // «Применить»: запустить миграцию фразы TX->RX
+      if ((val == 1 || val == 2) && !txPhraseMigActive && s_phraseDraftLen >= PHRASE_MIN_LEN) {
+        memcpy(txPhraseMig, s_phraseDraft, s_phraseDraftLen + 1);
+        txPhraseMig[s_phraseDraftLen] = '\0';
+        txPhraseMigStartMs  = millis();
+        txPhraseCommitHop   = (uint32_t)(millis() / HOP_PERIOD_MS) + 8;
+        txPhraseMigOk       = false;
+        txPhraseMigActive   = true;
+        cmdSyncRepeats      = CMD_SYNC_REPEATS;
+        Serial.printf("[TX CFG] Миграция фразы '%s': переключение на хопе %lu\n",
+                      txPhraseMig, (unsigned long)txPhraseCommitHop);
+      }
+      break;
   }
   sendCrsfParamEntry(paramId);
   if (refreshFreqEntry) {

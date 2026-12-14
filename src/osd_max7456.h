@@ -1,4 +1,4 @@
-﻿/*
+/*
  * osd_max7456.h — Драйвер аналогового SPI OSD (MAX7456 / AT7456E) для узла RX.
  * Ревизия 4:
  *  - уменьшенный чёткий шрифт 5x7 с тонкой чёрной обводкой (высота 7 строк вместо 16 штатных);
@@ -70,8 +70,10 @@
 #define OSD_SYM_XAXIS_NOW         0xAB   // указатель ▲ текущей частоты NOW
 #define OSD_SYM_XAXIS_BEST        0xAC   // указатель ◆ лучшей частоты BEST
 #define OSD_SYM_XAXIS_BOTH        0xAD   // совпадение NOW == BEST
+#define OSD_SYM_HBAR_TRACK        0xB0   // горизонтальный столбик: пустая ячейка (тонкий трек 2 пикс.)
+#define OSD_SYM_HBAR_FILL         0xB1   // горизонтальный столбик: заполненная ячейка (сплошной блок 6 пикс.)
 #define OSD_SYM_SIGNATURE         0xFE
-#define OSD_FONT_MAGIC_VER        0x41   // версия компактного шрифта 5x7 и узких столбиков
+#define OSD_FONT_MAGIC_VER        0x42   // версия: + глифы горизонтальных столбиков OSD1 (старый NVM сбрасывается)
 
 static uint8_t osdShadow[OSD_BUFFER_CHARS_PAL];
 static uint8_t osdShown[OSD_BUFFER_CHARS_PAL];
@@ -267,6 +269,19 @@ static void osdBuildSpectrumGlyph(uint8_t sym, uint8_t out54[54]) {
   osdPackGridToGlyph(px, false, out54);
 }
 
+// Ячейки горизонтального столбика OSD1 (TLQ/RSSI/SNR): FILL — сплошной блок 12x6 пикс.,
+// TRACK — тонкий трек 12x2 пикс. по центру блока (пустые ячейки образуют непрерывную шкалу)
+static void osdBuildHBarGlyph(uint8_t sym, uint8_t out54[54]) {
+  uint8_t px[18][12];
+  memset(px, 1, sizeof(px));
+  if (sym == OSD_SYM_HBAR_FILL) {
+    for (int y = 6; y <= 11; y++) for (int x = 0; x < 12; x++) px[y][x] = 2;
+  } else {
+    for (int x = 0; x < 12; x++) { px[8][x] = 2; px[9][x] = 2; }
+  }
+  osdPackGridToGlyph(px, false, out54);
+}
+
 static bool osdWaitNvrIdle(uint16_t maxMs) {
   for (uint16_t t = 0; t < maxMs * 4u; t++) {
     if ((osdReadReg(OSD_REG_STAT) & OSD_STAT_NVR_BUSY) == 0) return true;
@@ -337,6 +352,10 @@ static void osdEnsureCompactFontLoaded(void) {
   }
   for (uint8_t sym = OSD_SYM_BAR_GRID_TOP; sym <= OSD_SYM_XAXIS_BOTH; sym++) {
     osdBuildSpectrumGlyph(sym, g);
+    osdWriteNvmGlyph(sym, g);
+  }
+  for (uint8_t sym = OSD_SYM_HBAR_TRACK; sym <= OSD_SYM_HBAR_FILL; sym++) {
+    osdBuildHBarGlyph(sym, g);
     osdWriteNvmGlyph(sym, g);
   }
   memset(g, 0x55, sizeof(g));

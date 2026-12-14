@@ -1,4 +1,4 @@
-﻿// main.cpp — Основной модуль TX/RX CRSF <-> Semtech LR2021 (ESP32-S3, Smart-FHSS, Auto-Retune, Auto-LR, OSD1/OSD2)
+// main.cpp — Основной модуль TX/RX CRSF <-> Semtech LR2021 (ESP32-S3, Smart-FHSS, Auto-Retune, Auto-LR, OSD1/OSD2)
 // Ревизия 24 (совместно с config.h v1.3, crsf_lua.h, osd_max7456.h v3 и rf_engine.h)
 
 #include "config.h"
@@ -6,8 +6,13 @@
 #include "osd_max7456.h"
 #include "rf_engine.h"
 
-static constexpr uint32_t HOP_START_GUARD_MS = 3UL;
+// 15 мс: RX успевает сделать переход хопа (standby+setFrequency+restartRx ~6-10 мс)
+// до первого пакета TX — иначе теряется первый слот каждого хопа (Gp 1-4/сек -> LQ 96%)
+static constexpr uint32_t HOP_START_GUARD_MS = 15UL;
 static constexpr uint32_t HOP_END_GUARD_MS   = 3UL;
+// Жёсткий бюджет зонда спектра: окно [221,239) мс, хоп кончается на 250 мс —
+// если зонд затянется, RX пропадёт на первом слоте следующего хопа (потери ~2 пакет/с)
+static constexpr uint32_t SPEC_PROBE_BUDGET_US = 10000UL;
 
 SPIClass radioSPI(FSPI);
 LR2021Node radio = new Module(PIN_LR_NSS, PIN_LR_IRQ, PIN_LR_RST, PIN_LR_BUSY, radioSPI);
@@ -19,6 +24,7 @@ HardwareSerial crsfSerial(1);
 
 bool     wdtInitialized    = false;
 bool     radioOk           = false;
+char     bindPhrase[BIND_PHRASE_LEN] = BIND_PHRASE;   // RUNTIME-фраза (NVS "bphr")
 uint32_t bindUid           = 0;
 uint32_t cryptoSessionId   = 1;
 uint32_t txPktCtr          = 0;
@@ -45,8 +51,10 @@ uint8_t  autoLrMode           = AUTO_LR_OFF;
 bool     autoLrEngaged        = false;
 uint8_t  osdModeCfg           = OSD_MODE_1;
 uint8_t  osdSwitchIdx         = 0;
+uint8_t  profSwIdx            = 0;
 int32_t  hsOffset             = 0;
 bool     hopTimeValid         = false;
+uint32_t flightEpoch          = 0;   // TX: esp_random() на старте; RX: из BIND-пакета
 
 uint8_t  rcChannelsPacked[22] = {0};
 
@@ -65,6 +73,7 @@ uint32_t rxGapEvents          = 0;
 uint32_t rxGapMax             = 0;
 uint32_t rxProcMaxUs          = 0;
 uint32_t rxRestartMaxUs       = 0;
+uint32_t rxTransMaxUs         = 0;
 
 uint32_t windowReceived       = 0;
 uint8_t  currentLq            = 0;
@@ -74,9 +83,16 @@ float    lastSnr              = 0.0f;
 bool          rxSyncLocked    = false;
 bool          txBindMode      = false;
 bool          rxBindMode      = false;
+
+#if !IS_TX_NODE
+bool          rxPhraseMigPending       = false;           // получена новая фраза от TX
+char          rxPhraseMigPhrase[BIND_PHRASE_LEN] = {};
+uint32_t      rxPhraseCommitHop        = 0;               // хоп синхронного переключения
+#endif
 unsigned long txBindStartMs   = 0;
 unsigned long lastBindSendMs  = 0;
 unsigned long lastBindLedMs   = 0;
+unsigned long lastBindCastMs  = 0;   // последняя авто-трансляция BIND (восстановление связи)
 
 bool          btnLastRaw      = false;
 bool          btnPressed      = false;
@@ -92,7 +108,8 @@ TxState       txState         = TX_IDLE;
 unsigned long txStartMs       = 0;
 uint32_t      txOkCount       = 0;
 uint32_t      txTimeoutCnt    = 0;
-uint8_t       txRawBuf[64];
+uint32_t      txTxStartFailCnt = 0;
+uint8_t       txRawBuf[sizeof(CtrlPacket)];   // самый большой пакет — CtrlPacket (88B)
 
 bool      pendingConfigCmd    = false;
 RfProfile pendingProfile      = PROF_FAST;
@@ -142,6 +159,15 @@ uint16_t      txLastBestHalf   = 0;
 uint8_t       txLastRecWidth   = 0;
 bool          txLuaRefreshCfg  = false;
 uint8_t       txLastEffOsd     = 0xFF;
+uint8_t       txLastProfSwPos  = 0xFF;
+
+#if IS_TX_NODE
+bool          txPhraseMigActive   = false;                // идёт миграция BIND-фразы
+bool          txPhraseMigOk       = false;                // RX подтвердил (PHRASE_OK)
+char          txPhraseMig[BIND_PHRASE_LEN] = {};
+uint32_t      txPhraseCommitHop   = 0;                    // абсолютный хоп переключения
+unsigned long txPhraseMigStartMs  = 0;
+#endif
 
 static uint8_t calcTxTelemLq() {
   if (txTelemHistValid == 0) return 0;
@@ -202,6 +228,10 @@ static uint8_t  rxAutoMode        = AUTO_MODE_BIT_SCAN;
 static uint8_t  rxTelemLq         = 0;
 static uint32_t specProbedHop     = 0xFFFFFFFFu;
 static uint32_t rxTelemSentHop    = 0xFFFFFFFFu;
+static uint32_t rxProbeMaxUs      = 0;
+static uint32_t osdMaxUs          = 0;
+static uint32_t osdDrawCnt        = 0;
+static unsigned long lastProbeEndMs = 0;
 
 static uint8_t       rxActiveOsdMode    = OSD_MODE_1;
 static uint8_t       osdPrevDrawnMode   = 0xFF;
@@ -289,6 +319,16 @@ static bool acceptRxCounter(uint32_t session, uint32_t ctr, bool isBind) {
     rxPktGaps += gap;
     rxGapEvents++;
     if (gap > rxGapMax) rxGapMax = gap;
+    if (serialCanPrintLine()) {
+      // Локализация потерь: фаза принятого пакета, чётность/зонд текущего и предыдущего хопа
+      const uint32_t gMs  = (uint32_t)millis() + (uint32_t)hsOffset;
+      const uint32_t gHop = gMs / HOP_PERIOD_MS;
+      Serial.printf("[RX GAP] ф:%lu пропуск:%u тих:%lu мс хоп%lu(з:%d) пред%lu(з:%d)\n",
+                    (unsigned long)(gMs % HOP_PERIOD_MS), (unsigned)gap,
+                    (unsigned long)(millis() - lastRxPacketMs),
+                    (unsigned long)(gHop & 0xFFFFFFu), (int)((gHop & 1u) == 0 && specProbedHop == gHop),
+                    (unsigned long)((gHop - 1) & 0xFFFFFFu), (int)(specProbedHop == gHop - 1));
+    }
   }
   rxLastCtr = ctr;
   return true;
@@ -375,7 +415,8 @@ static void sendTelemNow(uint32_t txHopSeq) {
 
   uint8_t raw[sizeof(TelemPacket)];
   memcpy(raw, &tp, sizeof(tp));
-  sealPacket(raw, TELEM_ENC_OFF, TELEM_ENC_LEN, TELEM_MIC_LEN, tp.session, tp.pktCtr, CRYPTO_DOMAIN_UL);
+  sealPacket(raw, TELEM_ENC_OFF, TELEM_ENC_LEN, TELEM_MIC_LEN, tp.session, tp.pktCtr,
+             CRYPTO_DOMAIN_UL, flightEpoch);
 
   const uint16_t hopHalf = selectHopHalf(txHopSeq, workFreqHalfMhz, fhssWidthMhz, afhActiveMask, syncFreqCnt);
   radio.standby();
@@ -405,7 +446,12 @@ static void sendTelemNow(uint32_t txHopSeq) {
 static void specProbeStep(uint16_t restoreHalf, uint8_t points) {
   specInitIfNeeded(workFreqHalfMhz);
   if (specCount == 0) return;
+  const uint32_t probeT0 = micros();
+  uint8_t donePts = 0;
   for (uint8_t k = 0; k < points; k++) {
+    // Бюджет: лучше недосканировать (курсор продолжит со следующего вызова),
+    // чем выйти за конец хопа и потерять первый пакет следующего
+    if (k && (uint32_t)(micros() - probeT0) > SPEC_PROBE_BUDGET_US) break;
     const uint32_t pHz = specBinToKhz(specCursor) * 1000UL;
     radio.standby();
     // Зонд прыгает по всей полосе (включая переход сетки через край = десятки МГц):
@@ -418,6 +464,7 @@ static void specProbeStep(uint16_t restoreHalf, uint8_t points) {
       }
     }
     specCursor++;
+    donePts++;
     if (specCursor >= specCount) {
       specCursor = 0;
       if (specSweeps < 250) specSweeps++;
@@ -428,6 +475,15 @@ static void specProbeStep(uint16_t restoreHalf, uint8_t points) {
   currentFreqHalfMhz = 0;
   setRadioFreqHalfMhz(restoreHalf, true); // возврат на сетку без калибровки — быстрый и устойчивый
   restartRx();
+  lastProbeEndMs = millis();
+  const uint32_t probeUs = (uint32_t)(micros() - probeT0);
+  if (probeUs > rxProbeMaxUs) rxProbeMaxUs = probeUs;
+  if (serialCanPrintLine()) {
+    const uint32_t endPhase = ((uint32_t)millis() + (uint32_t)hsOffset) % HOP_PERIOD_MS;
+    Serial.printf("[RX PRB] ф:%lu точек:%u/%u заняло:%lu.%03lu мс\n",
+                  (unsigned long)endPhase, donePts, points,
+                  (unsigned long)(probeUs / 1000UL), (unsigned long)(probeUs % 1000UL));
+  }
 }
 #endif
 
@@ -446,6 +502,8 @@ void saveSettingsToNvs() {
   nvsPrefs.putUChar("autoLr", autoLrMode);
   nvsPrefs.putUChar("osdMd",  osdModeCfg);
   nvsPrefs.putUChar("osdSw",  osdSwitchIdx);
+  nvsPrefs.putUChar("profSw", profSwIdx);
+  nvsPrefs.putString("bphr",  bindPhrase);
 }
 
 void loadSettingsFromNvs() {
@@ -472,6 +530,12 @@ void loadSettingsFromNvs() {
   uint8_t defOsd      = nvsPrefs.isKey("osdEn") ? (nvsPrefs.getUChar("osdEn", 1) ? OSD_MODE_1 : OSD_MODE_OFF) : OSD_MODE_1;
   osdModeCfg          = constrain(nvsPrefs.getUChar("osdMd", defOsd), OSD_MODE_OFF, OSD_MODE_2);
   osdSwitchIdx        = constrain(nvsPrefs.getUChar("osdSw", 0), 0, OSD_SW_MAX_IDX);
+  profSwIdx           = constrain(nvsPrefs.getUChar("profSw", 0), 0, OSD_SW_MAX_IDX);
+  const String sp     = nvsPrefs.getString("bphr", "");
+  if (sp.length() >= PHRASE_MIN_LEN && sp.length() < BIND_PHRASE_LEN) {
+    memcpy(bindPhrase, sp.c_str(), sp.length() + 1);
+    bindPhrase[sp.length()] = '\0';
+  }
 #if !IS_TX_NODE
   rxActiveOsdMode     = osdModeCfg;
   rxAutoMode          = specScanEnabled ? AUTO_MODE_BIT_SCAN : 0;
@@ -580,9 +644,11 @@ void sendBindPacketNow() {
   pkt.txMs         = (uint32_t)millis();
   pkt.session      = cryptoSessionId;
   pkt.pktCtr       = ++txPktCtr;
+  pkt.flightEpoch  = flightEpoch;
 
   memcpy(txRawBuf, &pkt, sizeof(pkt));
-  sealPacket(txRawBuf, BIND_ENC_OFF, BIND_ENC_LEN, BIND_MIC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL);
+  // BIND: эпоха 0 — RX ещё не знает эпоху полёта; сама эпоха едет открытым полем pkt.flightEpoch
+  sealPacket(txRawBuf, BIND_ENC_OFF, BIND_ENC_LEN, BIND_MIC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL, 0);
   irqFlag = false;
   if (radio.startTransmit(txRawBuf, sizeof(pkt)) == RADIOLIB_ERR_NONE) {
     txState   = TX_SENDING;
@@ -617,6 +683,32 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
   }
   if (cmdSyncRepeats > 0) cmdSyncRepeats--;
 
+#if IS_TX_NODE
+  // Миграция BIND-фразы: переключение ключей строго на границе хопа commitHop
+  // (RX делает то же самое в своём цикле — узлы синхронны, окно рассинхрона нулевое)
+  if (txPhraseMigActive) {
+    const uint32_t absHop = (uint32_t)(now / HOP_PERIOD_MS);
+    if (!txPhraseMigOk) {
+      if (millis() - txPhraseMigStartMs >= 1200UL) {
+        txPhraseMigActive = false;
+        cmdSyncRepeats    = 0;
+        Serial.println("[TX PHR] Отмена миграции: RX не подтвердил новую фразу");
+        sendCrsfParamEntry(16);   // снять состояние «занято» в Lua-меню
+      }
+    } else if (absHop >= txPhraseCommitHop) {
+      memcpy(bindPhrase, txPhraseMig, BIND_PHRASE_LEN);
+      bindPhrase[BIND_PHRASE_LEN - 1] = '\0';
+      txPhraseMigActive = false;
+      saveSettingsToNvs();
+      deriveCryptoSecrets();
+      deriveHopPrfKey();
+      Serial.printf("[TX PHR] Фраза применена: %s, UID %08lX\n",
+                    bindPhrase, (unsigned long)bindUid);
+      sendCrsfParamEntry(16);     // снять состояние «занято» в Lua-меню
+    }
+  }
+#endif
+
   const uint16_t hopHalf = selectHopHalf((uint32_t)(now / HOP_PERIOD_MS),
                                          workFreqHalfMhz, fhssWidthMhz, txActiveMask, syncFreqCnt);
   if (hopHalf != currentFreqHalfMhz) {
@@ -646,11 +738,16 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
     pkt.pendMaskGen  = txPendSet ? txPendGen : 0;
     pkt.pendMask     = txPendSet ? txPendMask : 0;
     pkt.pendApplyHop = txPendSet ? txPendApplyHop : 0;
+    if (txPhraseMigActive) {
+      memcpy(pkt.newPhrase, txPhraseMig, BIND_PHRASE_LEN);
+      pkt.commitHop  = (uint16_t)txPhraseCommitHop;
+    }
     pkt.session      = cryptoSessionId;
     pkt.pktCtr       = ++txPktCtr;
 
     memcpy(txRawBuf, &pkt, sizeof(pkt));
-    sealPacket(txRawBuf, CTRL_ENC_OFF, CTRL_ENC_LEN, CTRL_MIC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL);
+    sealPacket(txRawBuf, CTRL_ENC_OFF, CTRL_ENC_LEN, CTRL_MIC_LEN, pkt.session, pkt.pktCtr,
+               CRYPTO_DOMAIN_DL, flightEpoch);
     pktLen = sizeof(pkt);
   } else {
     FastRcPacket pkt = {};
@@ -662,7 +759,8 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
     pkt.pktCtr  = ++txPktCtr;
 
     memcpy(txRawBuf, &pkt, sizeof(pkt));
-    sealPacket(txRawBuf, FAST_ENC_OFF, FAST_ENC_LEN, FAST_MIC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL);
+    sealPacket(txRawBuf, FAST_ENC_OFF, FAST_ENC_LEN, FAST_MIC_LEN, pkt.session, pkt.pktCtr,
+               CRYPTO_DOMAIN_DL, flightEpoch);
     pktLen = sizeof(pkt);
   }
 
@@ -670,6 +768,9 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
   if (radio.startTransmit(txRawBuf, pktLen) == RADIOLIB_ERR_NONE) {
     txState   = TX_SENDING;
     txStartMs = millis();
+  } else {
+    // pktCtr уже израсходован при формировании — пакет пропал, RX честно видит разрыв
+    txTxStartFailCnt++;
   }
 }
 
@@ -775,9 +876,18 @@ bool handleTxTelemetryPacket() {
       memcpy(&tp, raw, sizeof(tp));
       if ((tp.hdr & PKT_KIND_MASK) == PKT_KIND_TELEM && tp.uid == bindUid &&
           verifyPacketTag(raw, TELEM_ENC_OFF, TELEM_ENC_LEN, TELEM_MIC_LEN,
-                          tp.session, tp.pktCtr, CRYPTO_DOMAIN_UL)) {
+                          tp.session, tp.pktCtr, CRYPTO_DOMAIN_UL, flightEpoch)) {
         bool fresh = (!telemHaveSession || tp.session != telemLastSession ||
                       (int32_t)(tp.pktCtr - telemLastCtr) > 0);
+        // После перезаписи RX счётчик телеметрии стартует с нового случайного seed —
+        // TX может «помнить» более высокое значение и отбраковывать телеметрию часами.
+        // Если телеметрия молчала >= 30 c, доверяем новому счётчику (самолечение).
+        bool staleReseed = false;
+        if (!fresh && telemHaveSession && tp.session == telemLastSession &&
+            millis() - lastTelemMs >= 30000UL) {
+          fresh         = true;
+          staleReseed   = true;
+        }
         if (fresh) {
           uint32_t missed = 0;
           if (telemHaveSession && tp.session == telemLastSession && tp.pktCtr > telemLastCtr + 1u) {
@@ -791,13 +901,16 @@ bool handleTxTelemetryPacket() {
           telemLastCtr     = tp.pktCtr;
           recordTxTelemResult(true, missed);
 
-          decryptPacketBody(raw, TELEM_ENC_OFF, TELEM_ENC_LEN, tp.session, tp.pktCtr, CRYPTO_DOMAIN_UL);
+          decryptPacketBody(raw, TELEM_ENC_OFF, TELEM_ENC_LEN, tp.session, tp.pktCtr, CRYPTO_DOMAIN_UL, flightEpoch);
           memcpy(&tp, raw, sizeof(tp));
           const unsigned long now = millis();
           lastTelemMs      = now;
           lastTelemDecayMs = now;
           txTelemCnt++;
           gotValid = true;
+          if (staleReseed) {
+            Serial.println("[TX TLM] Принят новый счётчик RX (телеметрия молчала >=30 c)");
+          }
 
           const uint16_t fullMask = fullHopGridMask(workFreqHalfMhz, fhssWidthMhz);
           const uint16_t mask     = (tp.cleanMask & fullMask) ? (tp.cleanMask & fullMask) : fullMask;
@@ -811,6 +924,13 @@ bool handleTxTelemetryPacket() {
           }
 
           evaluateTxAutoAdapt(tp, now);
+
+          if (txPhraseMigActive && (tp.flags & TELEM_FLAG_PHRASE_OK)) {
+            if (!txPhraseMigOk) {
+              Serial.println("[TX PHR] RX подтвердил новую фразу (PHRASE_OK)");
+              txPhraseMigOk = true;
+            }
+          }
         } else {
           txTelemStaleCnt++;
         }
@@ -909,6 +1029,17 @@ void updateTxRadioLoop() {
       return;
     }
 
+    // Авто-восстановление связи: если телеметрия молчит >= 5 c (RX не синхронизирован —
+    // после прошивки/перезагрузки эпоха полёта ему неизвестна и CTRL/FAST валятся),
+    // трансляция BIND-пакета по сетке хопов каждые 500 мс. RX примет его, примет эпоху
+    // полёта (flightEpoch), рекалибрует часы (hsOffset) и подхватит CTRL/FAST.
+    // Трансляция прекращается с первой телеметрией.
+    if (txOkCount >= 20 && now - lastTelemMs >= 5000UL && now - lastBindCastMs >= 500UL) {
+      lastBindCastMs = now;
+      sendBindPacketNow();
+      return;
+    }
+
     const uint32_t phase = (uint32_t)(now % HOP_PERIOD_MS);
     if ((hopSeq & 1u) == 0 && txListenDoneHop != hopSeq &&
         phase >= REV_WINDOW_START_MS && phase < REV_WINDOW_START_MS + REV_WINDOW_LEN_MS) {
@@ -964,9 +1095,16 @@ void handleRxPacketIrq() {
   rxIrqCount++;
 
   size_t len = radio.getPacketLength();
-  if (len == 0 || len > 64) { restartRx(); return; }
+  if (len == 0 || len > sizeof(CtrlPacket)) {
+    // Пустой FIFO по ложному IRQ — обычное дело; подозрителен переполнение или «свежий» зонд
+    const bool recentPrb = (now - lastProbeEndMs < 60UL);
+    if (serialCanPrintLine() && (len > sizeof(CtrlPacket) || recentPrb)) {
+      Serial.printf("[RX LEN] len:%u прб:%d\n", (unsigned)len, (int)recentPrb);
+    }
+    restartRx(); return;
+  }
 
-  uint8_t raw[64];
+  uint8_t raw[sizeof(CtrlPacket)];
   if (radio.readData(raw, len) != RADIOLIB_ERR_NONE) {
     rxCrcErrors++;
     if (rxSyncLocked && lastRssi < -20.0f) afhRateHalf(currentFreqHalfMhz, -35);
@@ -983,15 +1121,26 @@ void handleRxPacketIrq() {
     if (rxSyncLocked && !rxBindMode) { resumeRx(); return; }
     BindPacket pkt;
     memcpy(&pkt, raw, sizeof(pkt));
-    if (pkt.uid != bindUid) { rxUidErrors++; resumeRx(); return; }
+    if (pkt.uid != bindUid) {
+      rxUidErrors++;
+      if (serialCanPrintLine()) {
+        const uint32_t uMs = (uint32_t)millis() + (uint32_t)hsOffset;
+        Serial.printf("[RX UID] ф:%lu len:%u raw:%02X%02X%02X%02X%02X%02X rssi:%d prb:%d\n",
+                      (unsigned long)(uMs % HOP_PERIOD_MS), (unsigned)len,
+                      raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], (int)pktRssi,
+                      (int)((now - lastProbeEndMs < 60UL) ? 1 : 0));
+      }
+      resumeRx(); return;
+    }
     if (!verifyPacketTag(raw, BIND_ENC_OFF, BIND_ENC_LEN, BIND_MIC_LEN,
-                         pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL)) {
+                         pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL, 0)) {
       rxMicErrors++; resumeRx(); return;
     }
     if (!acceptRxCounter(pkt.session, pkt.pktCtr, true)) { rxReplayRejects++; resumeRx(); return; }
-    decryptPacketBody((uint8_t*)&pkt, BIND_ENC_OFF, BIND_ENC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL);
+    decryptPacketBody((uint8_t*)&pkt, BIND_ENC_OFF, BIND_ENC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL, 0);
 
     cryptoSessionId = pkt.session;
+    flightEpoch     = pkt.flightEpoch;
     hopTimeValid    = false;
     rxUpdateClockOffset(pkt.txMs, now, len);
 
@@ -1033,9 +1182,20 @@ void handleRxPacketIrq() {
   if (kind == PKT_KIND_CTRL && len == sizeof(CtrlPacket)) {
     CtrlPacket pkt;
     memcpy(&pkt, raw, sizeof(pkt));
-    if (pkt.uid != bindUid) { rxUidErrors++; resumeRx(); return; }
+    if (pkt.uid != bindUid) {
+      rxUidErrors++;
+      if (serialCanPrintLine()) {
+        const uint32_t uMs = (uint32_t)millis() + (uint32_t)hsOffset;
+        Serial.printf("[RX UID] ф:%lu len:%u raw:%02X%02X%02X%02X%02X%02X rssi:%d prb:%d\n",
+                      (unsigned long)(uMs % HOP_PERIOD_MS), (unsigned)len,
+                      raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], (int)pktRssi,
+                      (int)((now - lastProbeEndMs < 60UL) ? 1 : 0));
+      }
+      resumeRx(); return;
+    }
+    if (flightEpoch == 0) { rxMicErrors++; resumeRx(); return; } // эпоха полёта ещё не принята — ждём BIND
     if (!verifyPacketTag(raw, CTRL_ENC_OFF, CTRL_ENC_LEN, CTRL_MIC_LEN,
-                         pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL)) {
+                         pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL, flightEpoch)) {
       rxMicErrors++;
       if (rxSyncLocked) afhRateHalf(currentFreqHalfMhz, -35);
       telemFlags |= THREAT_SPOOF;
@@ -1043,8 +1203,26 @@ void handleRxPacketIrq() {
       return;
     }
     if (!acceptRxCounter(pkt.session, pkt.pktCtr, false)) { rxReplayRejects++; resumeRx(); return; }
-    decryptPacketBody((uint8_t*)&pkt, CTRL_ENC_OFF, CTRL_ENC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL);
+    decryptPacketBody((uint8_t*)&pkt, CTRL_ENC_OFF, CTRL_ENC_LEN, pkt.session, pkt.pktCtr,
+                      CRYPTO_DOMAIN_DL, flightEpoch);
     cryptoSessionId = pkt.session;
+
+    // Миграция BIND-фразы: CTRL шифруется ТЕКУЩИМ (старым) ключом — принимаем,
+    // подтверждаем телеметрией (PHRASE_OK) и переключимся на хопе commitHop
+    if (pkt.newPhrase[0] != 0) {
+      const size_t plen = strnlen((const char*)pkt.newPhrase, BIND_PHRASE_LEN);
+      if (plen >= PHRASE_MIN_LEN && plen < BIND_PHRASE_LEN) {
+        if (!rxPhraseMigPending || rxPhraseCommitHop != pkt.commitHop ||
+            memcmp(rxPhraseMigPhrase, pkt.newPhrase, plen) != 0) {
+          memcpy(rxPhraseMigPhrase, pkt.newPhrase, plen + 1);
+          rxPhraseMigPhrase[plen] = '\0';
+          rxPhraseCommitHop = pkt.commitHop;
+          rxPhraseMigPending = true;
+        }
+      }
+      telemFlags |= TELEM_FLAG_PHRASE_OK;
+      telemPending = true;   // подтверждение с ближайшим окном телеметрии
+    }
 
     rxReportedPwrIdx = (pkt.txPowerIdx < NUM_POWER_LEVELS) ? pkt.txPowerIdx : (NUM_POWER_LEVELS - 1);
     rxTelemLq        = unpackTlqFromCtrl(pkt.autoMode, pkt.syncFreqCnt);
@@ -1127,9 +1305,20 @@ void handleRxPacketIrq() {
   } else if (kind == PKT_KIND_FAST_RC && len == sizeof(FastRcPacket)) {
     FastRcPacket pkt;
     memcpy(&pkt, raw, sizeof(pkt));
-    if (pkt.uid != bindUid) { rxUidErrors++; resumeRx(); return; }
+    if (pkt.uid != bindUid) {
+      rxUidErrors++;
+      if (serialCanPrintLine()) {
+        const uint32_t uMs = (uint32_t)millis() + (uint32_t)hsOffset;
+        Serial.printf("[RX UID] ф:%lu len:%u raw:%02X%02X%02X%02X%02X%02X rssi:%d prb:%d\n",
+                      (unsigned long)(uMs % HOP_PERIOD_MS), (unsigned)len,
+                      raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], (int)pktRssi,
+                      (int)((now - lastProbeEndMs < 60UL) ? 1 : 0));
+      }
+      resumeRx(); return;
+    }
+    if (flightEpoch == 0) { rxMicErrors++; resumeRx(); return; } // эпоха полёта ещё не принята — ждём BIND
     if (!verifyPacketTag(raw, FAST_ENC_OFF, FAST_ENC_LEN, FAST_MIC_LEN,
-                         pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL)) {
+                         pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL, flightEpoch)) {
       rxMicErrors++;
       if (rxSyncLocked) afhRateHalf(currentFreqHalfMhz, -35);
       telemFlags |= THREAT_SPOOF;
@@ -1137,7 +1326,8 @@ void handleRxPacketIrq() {
       return;
     }
     if (!acceptRxCounter(pkt.session, pkt.pktCtr, false)) { rxReplayRejects++; resumeRx(); return; }
-    decryptPacketBody((uint8_t*)&pkt, FAST_ENC_OFF, FAST_ENC_LEN, pkt.session, pkt.pktCtr, CRYPTO_DOMAIN_DL);
+    decryptPacketBody((uint8_t*)&pkt, FAST_ENC_OFF, FAST_ENC_LEN, pkt.session, pkt.pktCtr,
+                      CRYPTO_DOMAIN_DL, flightEpoch);
     cryptoSessionId = pkt.session;
     memcpy(rcChannelsPacked, pkt.rcPayload, 22);
     if (osdSwitchIdx > 0) {
@@ -1184,6 +1374,8 @@ void updateRxRadioLoop() {
   }
 
   if (rxTelemInFlight && (now - rxTelemStartMs >= 90UL)) {
+    // TX_DONE не пришёл — RX был глух ~90 мс; это даёт серии пропусков (MaxG 3..7)
+    if (serialCanPrintLine()) Serial.println("[RX TMO] TX_DONE телеметрии не пришёл за 90 мс");
     radio.standby();
     rxTelemInFlight = false;
     restartRx();
@@ -1225,6 +1417,27 @@ void updateRxRadioLoop() {
   HopGrid grid = buildHopGrid(workFreqHalfMhz, fhssWidthMhz);
   const bool hopTrack = hopTimeValid && (rxSyncLocked || (sinceRx < 2000UL));
 
+#if !IS_TX_NODE
+  // Миграция BIND-фразы: переключение ключей одновременно с TX на хопе commitHop.
+  // Привязано к часам (hopTimeValid), а не к синхронизации — RX коммитит по
+  // расписанию даже при кратковременной потере приёма. До вычисла hopHalf,
+  // иначе текущий хоп RX уже слушал бы по старой сетке.
+  if (rxPhraseMigPending && hopTimeValid) {
+    const uint32_t phHopSeq = ((uint32_t)now + (uint32_t)hsOffset) / HOP_PERIOD_MS;
+    if (phHopSeq >= rxPhraseCommitHop) {
+      rxPhraseMigPending = false;
+      memcpy(bindPhrase, rxPhraseMigPhrase, BIND_PHRASE_LEN);
+      bindPhrase[BIND_PHRASE_LEN - 1] = '\0';
+      telemFlags &= (uint8_t)~TELEM_FLAG_PHRASE_OK;
+      saveSettingsToNvs();
+      deriveCryptoSecrets();
+      deriveHopPrfKey();
+      Serial.printf("[RX PHR] Фраза применена: %s, UID %08lX\n",
+                    bindPhrase, (unsigned long)bindUid);
+    }
+  }
+#endif
+
   if (hopTrack) {
     const uint32_t txNowMs = (uint32_t)now + (uint32_t)hsOffset;
     const uint32_t hopSeq  = txNowMs / HOP_PERIOD_MS;
@@ -1251,10 +1464,15 @@ void updateRxRadioLoop() {
     }
 
     if (!rxTelemInFlight && hopHalf != currentFreqHalfMhz) {
+      const uint32_t trT0 = micros();
       radio.standby();
       currentFreqHalfMhz = 0;
-      setRadioFreqHalfMhz(hopHalf);
+      // Прыжок внутри сетки <=8 МГц: без калибровки — иначе медленный переход
+      // накладывается на первый слот хопа и даёт пропуск:1 на каждом чётном хопе
+      setRadioFreqHalfMhz(hopHalf, true);
       restartRx();
+      const uint32_t trUs = (uint32_t)(micros() - trT0);
+      if (trUs > rxTransMaxUs) rxTransMaxUs = trUs;
     }
 
     if (now - lastRehabMs >= AFH_REHAB_MS) {
@@ -1285,7 +1503,12 @@ void updateRxRadioLoop() {
         phase >= (REV_SEND_OFFSET_MS + REV_SEND_WINDOW_MS + 1UL) && phase < 239UL &&
         !rxTelemInFlight && specProbedHop != hopSeq) {
       specProbedHop = hopSeq;
-      specProbeStep(hopHalf, (rxActiveOsdMode == OSD_MODE_2) ? 8 : 4);
+      // Возврат радиоприёмника сразу на частоту СЛЕДУЮЩЕГО хопа: переход хопа
+      // не потребует повторного standby+setFrequency+restartRx и приёмник будет
+      // готов к первому слоту TX (иначе теряется его первый пакет).
+      const uint16_t nextHalf = selectHopHalf(hopSeq + 1u, workFreqHalfMhz, fhssWidthMhz,
+                                              afhActiveMask, syncFreqCnt);
+      specProbeStep(nextHalf, (rxActiveOsdMode == OSD_MODE_2) ? 8 : 4);
       return;
     }
   } else {
@@ -1477,6 +1700,28 @@ void pollButtonAndSerial() {
 }
 
 #if IS_TX_NODE
+// Позиция тумблера профиля -> режим: F55/LR жёстко фиксируют профиль и глушат
+// автологику; Auto включает авто-даунгрейд в LR при глушении с возвратом (BACK).
+static void applyProfileSwitchPos(uint8_t pos) {
+  const bool     wantAuto = (pos == PROF_SW_AUTO);
+  const uint8_t  newAutoLr = wantAuto ? AUTO_LR_BACK : AUTO_LR_OFF;
+  autoLrEngaged = false;
+  if (autoLrMode != newAutoLr) {
+    autoLrMode = newAutoLr;
+    saveSettingsToNvs();
+  }
+  const RfProfile target = (pos == PROF_SW_LR) ? PROF_LR : PROF_FAST;
+  if (workRfProfile == target) return;
+  pendingProfile     = target;
+  pendingFreqHalfMhz = workFreqHalfMhz;
+  pendingHopWidthMhz = fhssWidthMhz;
+  pendingSyncFreqCnt = syncFreqCnt;
+  pendingConfigCmd   = true;
+  cmdSyncRepeats     = CMD_SYNC_REPEATS;
+  Serial.printf("[TX PROF] Тумблер профиля: %s\n",
+                wantAuto ? "Auto (F55 + AutoLR-Back)" : profileName(target));
+}
+
 void pollTxDeviceInfoUpdates(unsigned long now) {
   if (!devInfoFirstDone || txBindMode != devInfoBindAnnounced) {
     devInfoFirstDone     = true;
@@ -1496,6 +1741,14 @@ void pollTxDeviceInfoUpdates(unsigned long now) {
   const uint8_t effOsd = evalOsdModeFromRc(rcChannelsPacked, osdSwitchIdx, osdModeCfg);
   if (osdSwitchIdx > 0 && effOsd != txLastEffOsd) {
     txLastEffOsd = effOsd;
+  }
+  if (profSwIdx > 0 && !txBindMode) {
+    const uint8_t pos = evalProfileSwFromRc(rcChannelsPacked, profSwIdx);
+    // при активном pendingConfigCmd позиция не запоминается — повтор на следующем опросе
+    if (pos != 0xFF && pos != txLastProfSwPos && !pendingConfigCmd) {
+      txLastProfSwPos = pos;
+      applyProfileSwitchPos(pos);
+    }
   }
   if (txBindMode) {
     if (now - lastDevInfoMs >= 1000UL) {
@@ -1531,8 +1784,7 @@ void setup() {
   radioSPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI);
   nvsPrefs.begin("lr2021s3", false);
   loadSettingsFromNvs();
-  computeBindUid();
-  deriveCryptoKey();
+  deriveCryptoSecrets();
   cryptoSessionId = esp_random();
   if (cryptoSessionId == 0) cryptoSessionId = 0x4C523230UL;
   deriveHopPrfKey();
@@ -1548,6 +1800,8 @@ void setup() {
 #else
   lastTelemMs      = millis();
   lastTelemDecayMs = millis();
+  flightEpoch      = esp_random();
+  if (flightEpoch == 0) flightEpoch = 0x464C5930UL;
 #endif
   currentRfProfile = workRfProfile;
 
@@ -1617,11 +1871,15 @@ void loop() {
     lastStatsMs = now;
     if (serialCanPrintLine()) {
       const uint8_t effOsd = evalOsdModeFromRc(rcChannelsPacked, osdSwitchIdx, osdModeCfg);
-      Serial.printf("[TX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | BEST:%.1f/%uM | OSD:%u | Ctr:%lu TLM:%lu(%u%%) TxA:%lu L:%lu M:%lu S:%lu | Pwr:%ddBm | OK:%lu TO:%lu\n",
+      static uint32_t txPrevWinCtr = 0;
+      const uint32_t sentWin = txPktCtr - txPrevWinCtr;
+      txPrevWinCtr = txPktCtr;
+      Serial.printf("[TX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | BEST:%.1f/%uM | OSD:%u | Ctr:%lu Sent:%lu Fail:%lu TLM:%lu(%u%%) TxA:%lu L:%lu M:%lu S:%lu | Pwr:%ddBm | OK:%lu TO:%lu\n",
                     txBindMode ? " BIND" : "", profileName(currentRfProfile), currentFreqHalfMhz * 0.5f,
                     fhssWidthMhz, syncFreqCnt, txActiveMask, txActiveGen,
                     txLastBestHalf * 0.5f, txLastRecWidth, effOsd,
-                    (unsigned long)txPktCtr, (unsigned long)txTelemCnt, txTelemLq,
+                    (unsigned long)txPktCtr, (unsigned long)sentWin, (unsigned long)txTxStartFailCnt,
+                    (unsigned long)txTelemCnt, txTelemLq,
                     (unsigned long)txTelemAnyCnt, (unsigned long)txTelemLenErr,
                     (unsigned long)txTelemMicErr, (unsigned long)txTelemStaleCnt,
                     clampChipPowerForBand(currentChipDbm),
@@ -1667,10 +1925,14 @@ void loop() {
       if (now - lastOsdFrameMs >= OSD_FRAME_PERIOD_MS || osdFlags != osdLastFlags) {
         lastOsdFrameMs = now;
         osdLastFlags   = osdFlags;
+        const uint32_t osdT0 = micros();
         osdSyncVideoMode();
         if (rxActiveOsdMode == OSD_MODE_2) osdDrawMode2(osdFlags, rxAutoMode, afhScore);
         else                               osdDrawMode1(osdFlags, osdStatus, rxAutoMode, afhActiveMask, afhActiveGen, rxTelemLq);
         osdRefresh();
+        const uint32_t osdUs = (uint32_t)(micros() - osdT0);
+        if (osdUs > osdMaxUs) osdMaxUs = osdUs;
+        osdDrawCnt++;
       }
     }
   }
@@ -1691,24 +1953,35 @@ void loop() {
     } else if (!rxSyncLocked) {
       currentLq = 0;
     }
+    const uint32_t recWin = windowReceived;
     windowReceived = 0;
 
     if (serialCanPrintLine()) {
       float instRssi = radioOk ? readInstantRssiDbm() : -127.0f;
-      Serial.printf("[RX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | LQ:%u%% TLQ:%u%% TSnt:%lu/%lu | BEST:%.1f/%uM | OSD:%u | RSSI:%d Inst:%d SNR:%.1f | CRC:%lu Gp:%u/%u\n",
+      Serial.printf("[RX%s] %-4s | %5.1fM | FHSS:%uM/S%u | AFH:%04X/G%u | LQ:%u%% TLQ:%u%% TSnt:%lu/%lu | BEST:%.1f/%uM | OSD:%u | RSSI:%d Inst:%d SNR:%.1f | CRC:%lu Gp:%u/%u MaxG:%lu Rec:%lu Rej:%lu Uid:%lu Mic:%lu | Proc:%lu Probe:%lu Rest:%lu Tr:%lu Osd:%lu/%lu us\n",
                     rxBindMode ? " BIND" : "", profileName(currentRfProfile), currentFreqHalfMhz * 0.5f,
                     fhssWidthMhz, syncFreqCnt, afhActiveMask, afhActiveGen,
                     currentLq, rxTelemLq,
                     (unsigned long)rxTelemSentCnt, (unsigned long)rxTelemFailCnt,
                     specBestHalf * 0.5f, specRecWidth, rxActiveOsdMode,
                     (int)lastRssi, (int)instRssi, lastSnr,
-                    (unsigned long)rxCrcErrors, (unsigned)rxPktGaps, (unsigned)rxGapEvents);
+                    (unsigned long)rxCrcErrors, (unsigned)rxPktGaps, (unsigned)rxGapEvents,
+                    (unsigned long)rxGapMax,
+                    (unsigned long)recWin, (unsigned long)rxReplayRejects,
+                    (unsigned long)rxUidErrors, (unsigned long)rxMicErrors,
+                    (unsigned long)rxProcMaxUs, (unsigned long)rxProbeMaxUs,
+                    (unsigned long)rxRestartMaxUs, (unsigned long)rxTransMaxUs,
+                    (unsigned long)osdMaxUs, (unsigned long)osdDrawCnt);
     }
     rxPktGaps      = 0;
     rxGapEvents    = 0;
     rxGapMax       = 0;
     rxProcMaxUs    = 0;
     rxRestartMaxUs = 0;
+    rxTransMaxUs   = 0;
+    rxProbeMaxUs   = 0;
+    osdMaxUs       = 0;
+    osdDrawCnt     = 0;
   }
 #endif
 }

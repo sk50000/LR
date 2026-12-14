@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // config.h — CRSF <-> Semtech LR2021 (ESP32-S3, Smart-FHSS, Sync 1..4, SpecScan, Auto-Retune, Auto-LR, OSD1/OSD2)
 
 #include <Arduino.h>
@@ -18,6 +18,13 @@
 #ifndef BIND_PHRASE
 #define BIND_PHRASE "my-secret-lr2021-phrase"
 #endif
+
+// RUNTIME-фраза: загружается из NVS при старте; меняется через Lua-меню TX
+// (миграция передаёт новую фразу по живому каналу старым ключом, оба узла
+// перестраивают uid/ключи одновременно на границе хопа commitHop)
+#define BIND_PHRASE_LEN   24   // буфер фразы (23 символа + NUL)
+#define PHRASE_MIN_LEN    4    // минимальная длина фразы
+extern char bindPhrase[BIND_PHRASE_LEN];
 
 #define FW_VERSION_STR "1.3"
 
@@ -213,6 +220,24 @@ static inline uint8_t evalOsdModeFromRc(const uint8_t rc[22], uint8_t swIdx, uin
   return OSD_MODE_OFF;
 }
 
+// Переключение РЧ-профиля тумблером пульта (3 позиции на CH5..CH16):
+// верх (<650) -> жёстко Fast 55, середина (650..1350) -> жёстко LR 250k/SF7,
+// низ (>1350) -> Auto (старт с Fast 55, авто-даунгрейд в LR при глушении и возврат)
+enum ProfSwPos : uint8_t {
+  PROF_SW_F55  = 0,
+  PROF_SW_LR   = 1,
+  PROF_SW_AUTO = 2
+};
+
+static inline uint8_t evalProfileSwFromRc(const uint8_t rc[22], uint8_t swIdx) {
+  if (swIdx == 0 || swIdx > OSD_SW_MAX_IDX) return 0xFF;
+  const uint16_t v = unpackCrsfChannel(rc, (uint8_t)(swIdx + 3)); // swIdx 1 -> CH5 (индекс 4)
+  if (v == 0) return 0xFF;
+  if (v < 650)   return PROF_SW_F55;
+  if (v <= 1350) return PROF_SW_LR;
+  return PROF_SW_AUTO;
+}
+
 #define BIND_FREQ_LF_HALF_MHZ 1008
 #define BIND_FREQ_HF_HALF_MHZ 4800
 
@@ -248,6 +273,7 @@ static inline uint16_t bindFreqHalfMhzFor(uint16_t workHalfMhz) {
 #define THREAT_SPOOF          0x02
 #define THREAT_LOW_SNR        0x04
 #define THREAT_BARRAGE        0x08
+#define TELEM_FLAG_PHRASE_OK  0x10  // RX принял новую BIND-фразу (подтверждение миграции)
 
 #define TX_MIN_CHIP_DBM     (-9)
 #define TX_MAX_CHIP_DBM     (22)
@@ -310,6 +336,11 @@ static inline const char* profileName(RfProfile p) { return (p == PROF_LR) ? "LR
 
 #define CRYPTO_KEY_LEN   16
 #define CRYPTO_TAG_LEN   8
+
+// Итерации PBKDF2-HMAC-SHA256 при выводе ключа и uid из BIND-фразы:
+// офлайн-перебор фразы дорожает во ~100000 раз против одиночного SHA-256.
+// Время вывода логируется при старте; при долгой загрузке значение можно снизить.
+#define KDF_PBKDF2_ITERS 100000
 #define CRYPTO_DOMAIN_DL 0
 #define CRYPTO_DOMAIN_UL 1
 
@@ -318,6 +349,7 @@ struct __attribute__((packed)) BindPacket {
   uint32_t uid;
   uint32_t session;
   uint32_t pktCtr;
+  uint32_t flightEpoch;  // эпоха полёта (открытым текстом): RX принимает её с BIND и сверяет с ней все пакеты
   uint8_t  rfProfile;
   uint16_t freqHalfMhz;
   uint8_t  fhssWidthMhz;
@@ -355,6 +387,8 @@ struct __attribute__((packed)) CtrlPacket {
   uint8_t  pendMaskGen;
   uint16_t pendMask;
   uint16_t pendApplyHop;
+  uint8_t  newPhrase[BIND_PHRASE_LEN]; // новая BIND-фраза (шифруется ТЕКУЩИМ ключом)
+  uint16_t commitHop;                  // абсолютный хоп синхронного переключения ключей
   uint8_t  mic[CRYPTO_TAG_LEN];
 };
 
@@ -386,9 +420,9 @@ static constexpr size_t TELEM_ENC_OFF = offsetof(TelemPacket, cleanMask);
 static constexpr size_t TELEM_ENC_LEN = offsetof(TelemPacket, mic) - TELEM_ENC_OFF;
 static constexpr size_t TELEM_MIC_LEN = offsetof(TelemPacket, mic);
 
-static_assert(sizeof(BindPacket)   == 30, "BindPacket layout changed");
+static_assert(sizeof(BindPacket)   == 34, "BindPacket layout changed");
 static_assert(sizeof(FastRcPacket) == 47, "FastRcPacket layout changed");
-static_assert(sizeof(CtrlPacket)   == 62, "CtrlPacket layout changed");
+static_assert(sizeof(CtrlPacket)   == 88, "CtrlPacket layout changed");
 static_assert(sizeof(TelemPacket)  == 33, "TelemPacket layout changed");
 
 struct __attribute__((packed)) CrsfLinkStats {
@@ -446,6 +480,7 @@ extern uint8_t  autoLrMode;
 extern bool     autoLrEngaged;
 extern uint8_t  osdModeCfg;
 extern uint8_t  osdSwitchIdx;
+extern uint8_t  profSwIdx;      // канал тумблера профиля РЧ (0 = выкл, 1..12 = CH5..CH16)
 
 extern uint8_t  rcChannelsPacked[22];
 
@@ -458,6 +493,7 @@ extern uint32_t rxMicErrors;
 extern uint32_t rxReplayRejects;
 extern uint32_t txPktCtr;
 extern uint32_t cryptoSessionId;
+extern uint32_t flightEpoch;    // TX: случайная на старте; RX: принята из BIND, вся константа на полёт
 
 extern uint32_t windowReceived;
 extern uint8_t  currentLq;
@@ -467,6 +503,15 @@ extern float    lastSnr;
 extern bool     rxSyncLocked;
 extern bool     txBindMode;
 extern bool     rxBindMode;
+
+#if IS_TX_NODE
+extern bool          txPhraseMigActive;   // идёт миграция BIND-фразы TX->RX
+extern bool          txPhraseMigOk;       // RX подтвердил фразу (PHRASE_OK)
+extern char          txPhraseMig[BIND_PHRASE_LEN];
+extern uint32_t      txPhraseCommitHop;   // абсолютный хоп переключения ключей
+extern unsigned long txPhraseMigStartMs;
+extern uint8_t       txLastProfSwPos;     // последняя применённая позиция тумблера профиля (0xFF = нет)
+#endif
 
 extern bool      pendingConfigCmd;
 extern RfProfile pendingProfile;
@@ -493,12 +538,4 @@ static inline void initHardwareWatchdog() {
   wdtInitialized = true;
 }
 
-static inline void computeBindUid() {
-  uint32_t hash = 2166136261UL;
-  const char* p = BIND_PHRASE;
-  while (*p) {
-    hash ^= (uint8_t)(*p++);
-    hash *= 16777619UL;
-  }
-  bindUid = (hash != 0) ? hash : 0x4A91C7E2UL;
-}
+

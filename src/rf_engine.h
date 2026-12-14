@@ -1,5 +1,5 @@
-﻿#pragma once
-// rf_engine.h — AES-128-CCM-64, SipHash-2-4, Smart-FHSS + Sync 1..4,
+#pragma once
+// rf_engine.h — PBKDF2-HMAC-SHA256 (ключ+uid из фразы), AES-128-CCM-64, SipHash-2-4, Smart-FHSS + Sync 1..4,
 // анализатор спектра (-90..0 dBm) и компактные экраны OSD1 / OSD2 по центру слева с отступом от края
 
 #include "config.h"
@@ -7,6 +7,7 @@
 
 #include <mbedtls/aes.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/md.h>
 
 extern bool radioOk;
 
@@ -73,20 +74,54 @@ static uint8_t  cryptoKey[CRYPTO_KEY_LEN];
 static bool     aesReady  = false;
 static uint64_t siphashK0 = 0, siphashK1 = 0;
 
-static inline void deriveCryptoKey() {
-  uint8_t digest[32];
-  mbedtls_sha256_context ctx;
-  mbedtls_sha256_init(&ctx);
-  mbedtls_sha256_starts(&ctx, 0);
-  static const char salt[] = "LR2021-LINK-AES128";
-  mbedtls_sha256_update(&ctx, (const uint8_t*)salt, sizeof(salt) - 1);
-  mbedtls_sha256_update(&ctx, (const uint8_t*)BIND_PHRASE, strlen(BIND_PHRASE));
-  mbedtls_sha256_finish(&ctx, digest);
-  mbedtls_sha256_free(&ctx);
-  memcpy(cryptoKey, digest, CRYPTO_KEY_LEN);
+// PBKDF2-HMAC-SHA256 (RFC 8018), один блок выхода (32 байта): out = U_c,
+// где U_1 = HMAC(pw, salt||BE32(1)), U_j = HMAC(pw, U_{j-1}). Цепочка HMAC
+// последовательна — распараллеливание и «пропуск итераций» невозможны.
+static inline void pbkdf2Sha256Block(const uint8_t* pw, size_t pwLen,
+                                     const uint8_t* salt, size_t saltLen,
+                                     uint32_t iters, uint8_t out[32]) {
+  mbedtls_md_context_t ctx;
+  const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, md, 1); // 1 = HMAC-режим
+  uint8_t a[32];
+  static const uint8_t be4One[4] = { 0, 0, 0, 1 };
+  mbedtls_md_hmac_starts(&ctx, pw, pwLen);
+  mbedtls_md_hmac_update(&ctx, salt, saltLen);
+  mbedtls_md_hmac_update(&ctx, be4One, 4);
+  mbedtls_md_hmac_finish(&ctx, a);                    // U1
+  for (uint32_t i = 1; i < iters; i++) {              // U2..Uc
+    mbedtls_md_hmac_reset(&ctx);
+    mbedtls_md_hmac_update(&ctx, a, 32);
+    mbedtls_md_hmac_finish(&ctx, a);
+    if ((i & 0x3FFu) == 0) esp_task_wdt_reset();      // страховка, если WDT уже активен
+  }
+  mbedtls_md_free(&ctx);
+  memcpy(out, a, 32);
+}
+
+// Единый вывод секрета сети: PBKDF2(фраза, соль-v2, KDF_PBKDF2_ITERS) ->
+// cryptoKey[0..15] (AES-128) и bindUid = BE32(out[16..19]). uid открыт в эфире,
+// поэтому он обязан быть производным от растянутого секрета — иначе перебор
+// фразы сводился бы к дешёвой сверке быстрым FNV-хэшем в обход PBKDF2.
+// Соль «-v2» отделяет схему от старой (однократный SHA-256): узлы со старой прошивкой
+// не свяжутся (у них другой uid и ключ) — обновлять TX и RX одновременно.
+static inline void deriveCryptoSecrets() {
+  const unsigned long t0 = millis();
+  uint8_t out[32];
+  static const char salt[] = "LR2021-LINK-AES128-v2";
+  pbkdf2Sha256Block((const uint8_t*)bindPhrase, strlen(bindPhrase),
+                    (const uint8_t*)salt, sizeof(salt) - 1,
+                    KDF_PBKDF2_ITERS, out);
+  memcpy(cryptoKey, out, CRYPTO_KEY_LEN);
+  const uint32_t uid = ((uint32_t)out[16] << 24) | ((uint32_t)out[17] << 16) |
+                       ((uint32_t)out[18] << 8)  |  (uint32_t)out[19];
+  bindUid = (uid != 0) ? uid : 0x4A91C7E2UL;
   mbedtls_aes_init(&aesCtx);
   aesReady = (mbedtls_aes_setkey_enc(&aesCtx, cryptoKey, CRYPTO_KEY_LEN * 8) == 0);
-  Serial.printf("[CRYPTO] AES-128: %s\n", aesReady ? "OK" : "ОШИБКА");
+  Serial.printf("[CRYPTO] PBKDF2-HMAC-SHA256 iters:%u time:%lums AES-128: %s uid:%08lX\n",
+                (unsigned)KDF_PBKDF2_ITERS, millis() - t0,
+                aesReady ? "OK" : "ОШИБКА", (unsigned long)bindUid);
 }
 
 static inline void aesEncryptBlock(const uint8_t in[16], uint8_t out[16]) {
@@ -163,11 +198,15 @@ static inline uint32_t hopPrf32(uint32_t hopSeq) {
   return (uint32_t)(siphash24(msg, sizeof(msg), siphashK0, siphashK1) & 0xFFFFFFFFu);
 }
 
-static inline void makeNonce13(uint8_t nonce[13], uint32_t session, uint32_t pktCtr, uint8_t domain) {
+// Эпоха = номер полёта (flightEpoch): случайное число, выбранное TX один раз на старте.
+// Постоянна в течение полёта; BIND запечатывается с эпохой 0 (RX ещё не знает эпоху).
+// Пакет другой эпохи (прошлый полёт) не верифицируется и не расшифровывается.
+static inline void makeNonce13(uint8_t nonce[13], uint32_t session, uint32_t pktCtr,
+                               uint8_t domain, uint32_t epoch) {
   putBe32(&nonce[0], session);
   putBe32(&nonce[4], pktCtr);
   nonce[8] = domain;
-  nonce[9] = 0; nonce[10] = 0; nonce[11] = 0; nonce[12] = 0;
+  putBe32(&nonce[9], epoch);
 }
 
 static inline void ccmCtrBlock(const uint8_t nonce[13], uint16_t counter, uint8_t out[16]) {
@@ -224,19 +263,19 @@ static inline void ccmComputeTag(const uint8_t* hdr, size_t aLen, const uint8_t*
 }
 
 static inline void sealPacket(uint8_t* buf, size_t encOff, size_t encLen, size_t micOff,
-                              uint32_t session, uint32_t ctr, uint8_t domain) {
+                              uint32_t session, uint32_t ctr, uint8_t domain, uint32_t epoch) {
   if (!aesReady) { memset(buf + micOff, 0, CRYPTO_TAG_LEN); return; }
   uint8_t nonce[13];
-  makeNonce13(nonce, session, ctr, domain);
+  makeNonce13(nonce, session, ctr, domain, epoch);
   ccmXorBody(buf + encOff, encLen, nonce);
   ccmComputeTag(buf, encOff, buf + encOff, encLen, nonce, buf + micOff);
 }
 
 static inline bool verifyPacketTag(const uint8_t* buf, size_t encOff, size_t encLen, size_t micOff,
-                                   uint32_t session, uint32_t ctr, uint8_t domain) {
+                                   uint32_t session, uint32_t ctr, uint8_t domain, uint32_t epoch) {
   if (!aesReady) return false;
   uint8_t nonce[13], tag[CRYPTO_TAG_LEN];
-  makeNonce13(nonce, session, ctr, domain);
+  makeNonce13(nonce, session, ctr, domain, epoch);
   ccmComputeTag(buf, encOff, buf + encOff, encLen, nonce, tag);
   uint8_t diff = 0;
   for (size_t i = 0; i < CRYPTO_TAG_LEN; i++) diff |= (uint8_t)(tag[i] ^ buf[micOff + i]);
@@ -244,9 +283,9 @@ static inline bool verifyPacketTag(const uint8_t* buf, size_t encOff, size_t enc
 }
 
 static inline void decryptPacketBody(uint8_t* buf, size_t encOff, size_t encLen,
-                                     uint32_t session, uint32_t ctr, uint8_t domain) {
+                                     uint32_t session, uint32_t ctr, uint8_t domain, uint32_t epoch) {
   uint8_t nonce[13];
-  makeNonce13(nonce, session, ctr, domain);
+  makeNonce13(nonce, session, ctr, domain, epoch);
   ccmXorBody(buf + encOff, encLen, nonce);
 }
 
@@ -511,29 +550,60 @@ static inline void osdWriteIndented(uint8_t row, const char* text, uint8_t width
   osdWrite(OSD_MARGIN_X, row, buf);
 }
 
-// OSD1: по центру слева с отступом 2 символа (6 компактных строк x 19 символов, с выводом LQ и TLQ)
+// Горизонтальный столбик OSD1: 7 ячеек (на 30% уже прежних 10), percent 0..100.
+// С кастомными глифами — графика: сплошной блок (FILL) / тонкий трек (TRACK);
+// без них (NVM не перезаписана) — ASCII '#' заполнено, '.' пусто.
+static inline void osdMakeHBar(char out[8], uint8_t percent) {
+  const uint8_t filled = (uint8_t)(((uint16_t)constrain((int)percent, 0, 100) * 7u + 50u) / 100u);
+  const bool    custom = osdHasCustomGlyphs();
+  for (uint8_t i = 0; i < 7u; i++) {
+    if (i < filled) out[i] = custom ? (char)OSD_SYM_HBAR_FILL  : '#';
+    else            out[i] = custom ? (char)OSD_SYM_HBAR_TRACK : '.';
+  }
+  out[7] = '\0';
+}
+
+// OSD1: по центру слева с отступом 2 символа (7 строк × 18 симв. — компактность на 30%;
+// TLQ/RSSI/SNR — графические горизонтальные столбики 7 ячеек со значением справа)
 static inline void osdDrawMode1(uint8_t osdFlags, uint8_t osdStatus, uint8_t rxAutoMode,
                                 uint16_t afhMask, uint8_t afhGen, uint8_t telemLq) {
+  (void)afhGen;
   const uint8_t totalRows = osdGetRowsCount();
-  const uint8_t y0 = (totalRows > 6u) ? (uint8_t)((totalRows - 6u) / 2u) : 0u;
+  const uint8_t y0 = (totalRows > 7u) ? (uint8_t)((totalRows - 7u) / 2u) : 0u;
   char raw[28];
+  char bar[8];
 
   const char* stStr = (osdStatus == 2) ? "BND" : ((osdStatus == 1) ? "LNK" : "SCN");
-  snprintf(raw, sizeof(raw), "RX %s %s %s%s%s",
+  snprintf(raw, sizeof(raw), "%s %s %s%s%s",
            stStr, profileName(currentRfProfile),
            (rxAutoMode & AUTO_MODE_BIT_RETUNE) ? "AR " : "",
            (rxAutoMode & (AUTO_MODE_BIT_ALR_LATCH | AUTO_MODE_BIT_ALR_BACK)) ? "AL " : "",
            (rxAutoMode & AUTO_MODE_BIT_SCAN) ? "SC" : "");
-  osdWriteIndented((uint8_t)(y0 + 0u), raw, 19);
+  osdWriteIndented((uint8_t)(y0 + 0u), raw, 18);
 
   snprintf(raw, sizeof(raw), "FRQ:%5.1f FH:%u/%u", workFreqHalfMhz * 0.5f, fhssWidthMhz, syncFreqCnt);
-  osdWriteIndented((uint8_t)(y0 + 1u), raw, 19);
+  osdWriteIndented((uint8_t)(y0 + 1u), raw, 18);
 
-  snprintf(raw, sizeof(raw), "LQ:%3u%% TLQ:%3u%%", currentLq, (osdStatus == 1) ? telemLq : 0u);
-  osdWriteIndented((uint8_t)(y0 + 2u), raw, 19);
+  const uint8_t tlqShow = (osdStatus == 1) ? telemLq : 0u;
+  osdMakeHBar(bar, tlqShow);
+  snprintf(raw, sizeof(raw), "TLQ [%s] %3u%%", bar, (unsigned)tlqShow);
+  osdWriteIndented((uint8_t)(y0 + 2u), raw, 18);
 
-  snprintf(raw, sizeof(raw), "RS:%4d SNR:%4.1f", (int)lastRssi, lastSnr);
-  osdWriteIndented((uint8_t)(y0 + 3u), raw, 19);
+  // RSSI: шкала -100..0 дБм (0 дБм — полный столбик, -100 дБм и хуже — пустой)
+  {
+    const int rPct = constrain((int)lastRssi + 100, 0, 100);
+    osdMakeHBar(bar, (uint8_t)rPct);
+    snprintf(raw, sizeof(raw), "RSS [%s] %4d", bar, (int)lastRssi);
+  }
+  osdWriteIndented((uint8_t)(y0 + 3u), raw, 18);
+
+  // SNR: шкала -10..+14 дБ
+  {
+    const int sPct = constrain((int)((lastSnr + 10.0f) * 100.0f / 24.0f), 0, 100);
+    osdMakeHBar(bar, (uint8_t)sPct);
+    snprintf(raw, sizeof(raw), "SNR [%s] %4.1f", bar, lastSnr);
+  }
+  osdWriteIndented((uint8_t)(y0 + 4u), raw, 18);
 
   if (!(rxAutoMode & AUTO_MODE_BIT_SCAN)) {
     snprintf(raw, sizeof(raw), "BEST:SCAN OFF");
@@ -542,7 +612,7 @@ static inline void osdDrawMode1(uint8_t osdFlags, uint8_t osdStatus, uint8_t rxA
   } else {
     snprintf(raw, sizeof(raw), "BEST:%5.1f R:%2uM", specBestHalf * 0.5f, specRecWidth);
   }
-  osdWriteIndented((uint8_t)(y0 + 4u), raw, 19);
+  osdWriteIndented((uint8_t)(y0 + 5u), raw, 18);
 
   char thr[16] = {0};
   int n = 0;
@@ -551,12 +621,11 @@ static inline void osdDrawMode1(uint8_t osdFlags, uint8_t osdStatus, uint8_t rxA
   if (osdFlags & THREAT_SPOOF)   n += snprintf(thr + n, sizeof(thr) - n, "SPF ");
   if (osdFlags & THREAT_LOW_SNR) n += snprintf(thr + n, sizeof(thr) - n, "LOW");
   if (n == 0) {
-    snprintf(raw, sizeof(raw), "AFH:%04X G%u %s", afhMask, afhGen,
-             osdStatus == 1 ? "OK" : (osdStatus == 2 ? "BND" : "---"));
+    snprintf(raw, sizeof(raw), "AFH:%04X LQ:%3u%%", afhMask, currentLq);
   } else {
     snprintf(raw, sizeof(raw), "! %s!", thr);
   }
-  osdWriteIndented((uint8_t)(y0 + 5u), raw, 19);
+  osdWriteIndented((uint8_t)(y0 + 6u), raw, 18);
 }
 
 // OSD2: уменьшенный на 30% по ширине анализатор спектра (13 столбиков + 4 симв. шкалы = 17 симв. ширины),
