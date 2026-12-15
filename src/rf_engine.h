@@ -399,6 +399,8 @@ static uint8_t  specSweeps    = 0;
 static uint16_t specBestHalf  = 0;
 static uint8_t  specRecWidth  = DEFAULT_HOP_WIDTH_MHZ;
 static bool     specBarrage   = false;
+static int8_t   specJamThrDbm = JAM_THR_DBM[JAM_THR_DEFAULT_IDX]; // критерий зашумления (из Lua через CTRL)
+static bool     bandAutoAllowed = true;  // разрешён ли RX Census других полос (бит 0x80 CTRL)
 
 static inline void specInitIfNeeded(uint16_t workHalf) {
   const uint8_t bIdx = freqBandIndex(workHalf);
@@ -485,7 +487,7 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
   for (uint16_t i = 0; i < specCount; i++) {
     eff[i] = specEffectiveNoiseDbm(i, g, afhScore);
     if (i == 0 || eff[i] < minDbm) minDbm = eff[i];
-    if (eff[i] > -78) noisyBins++;
+    if (eff[i] > specJamThrDbm) noisyBins++;
   }
   const int cleanThr = max(minDbm + 10, -86);
   const uint8_t coreMhz = (band.maxHopWidthMhz < 8) ? band.maxHopWidthMhz : 8;
@@ -534,7 +536,7 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
 
   specBestHalf = centerHalf;
   specRecWidth = recW;
-  specBarrage  = ((uint32_t)noisyBins * 100u >= (uint32_t)specCount * 65u) || (bestAvg > -78);
+  specBarrage  = ((uint32_t)noisyBins * 100u >= (uint32_t)specCount * 65u) || (bestAvg > specJamThrDbm);
 }
 
 // Вывод строки с отступом слева OSD_MARGIN_X и выравниванием по ширине блока

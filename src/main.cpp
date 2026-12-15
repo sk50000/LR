@@ -49,6 +49,8 @@ uint8_t  specStepIdx          = SPEC_STEP_DEFAULT_IDX;   // шаг спектр�
 bool     autoRetuneEnabled    = false;
 uint8_t  autoLrMode           = AUTO_LR_OFF;
 bool     autoLrEngaged        = false;
+bool     bandAutoEnabled      = true;    // авто-миграция FHSS в чистую полосу (Lua «Band Auto»)
+uint8_t  jamThrIdx            = JAM_THR_DEFAULT_IDX;  // критерий зашумления (Lua «Jam Thr»)
 uint8_t  osdModeCfg           = OSD_MODE_1;
 uint8_t  osdSwitchIdx         = 0;
 uint8_t  profSwIdx            = 0;
@@ -391,6 +393,128 @@ static int8_t computeRxTelemChipDbm() {
   return dbm;
 }
 
+// ==================== АВТО-МИГРАЦИЯ ПОЛОС: ОБСЛЕДОВАНИЕ RX ДРУГИХ ПОЛОС ====================
+// Когда текущая полоса зашумлена (specBarrage), RX в окна зонда спектра меряет
+// RSSI в нескольких точках каждой соседней полосы. Итог уходит в телеметрии
+// (bestFreqHalf + THREAT_BAND_OK / THREAT_BAND_SCAN), а TX переносит всю
+// FHSS-сетку через CTRL. Если чистой полосы нет — TX откатывается в LR (auto).
+#define BAND_CENSUS_PTS         6       // точек замера на полосу
+#define BAND_CENSUS_MARGIN_HM   6       // отступ от края полосы (в half-MHz)
+#define BAND_CENSUS_BLOCK_MS    30000UL // пауза повтора, если чистой полосы нет
+
+static bool     bandCensusActive = false;
+static uint16_t bandCensusTarget = 0;
+static uint8_t  bandCensusOrder[NUM_FREQ_BANDS];
+static int32_t  bandCensusSum[NUM_FREQ_BANDS];
+static uint16_t bandCensusCnt[NUM_FREQ_BANDS];
+static uint8_t  bandCensusN    = 0;
+static uint8_t  bandCensusBand = 0;
+static uint8_t  bandCensusPt   = 0;
+static uint32_t bandCensusBlockUntilMs = 0;
+
+static void bandCensusReset() {
+  bandCensusActive = false;
+  bandCensusTarget = 0;
+}
+
+static void bandCensusStart(uint16_t curHalf) {
+  const uint8_t curIdx = freqBandIndex(curHalf);
+  uint8_t  order[NUM_FREQ_BANDS];
+  uint32_t dist[NUM_FREQ_BANDS];
+  uint8_t  m = 0;
+  for (uint8_t i = 0; i < NUM_FREQ_BANDS; i++) {
+    if (!FREQ_BANDS[i].enabled || i == curIdx) continue;
+    const uint16_t c = FREQ_BANDS[i].defHalfMhz;
+    order[m] = i;
+    dist[m]  = (curHalf > c) ? ((uint32_t)curHalf - c) : ((uint32_t)c - curHalf);
+    m++;
+  }
+  for (uint8_t a = 1; a < m; a++) {   // вставка по удалённости центра от текущей полосы
+    const uint8_t  oi = order[a];
+    const uint32_t di = dist[a];
+    int8_t b = (int8_t)a - 1;
+    while (b >= 0 && dist[b] > di) { order[b + 1] = order[b]; dist[b + 1] = dist[b]; b--; }
+    order[b + 1] = oi;
+    dist[b + 1]  = di;
+  }
+  bandCensusN    = m;
+  bandCensusBand = 0;
+  bandCensusPt   = 0;
+  bandCensusTarget = 0;
+  bandCensusActive = (m > 0);
+  for (uint8_t i = 0; i < m; i++) {
+    bandCensusOrder[i] = order[i];
+    bandCensusSum[i]   = 0;
+    bandCensusCnt[i]   = 0;
+  }
+  if (!bandCensusActive) bandCensusBlockUntilMs = millis() + BAND_CENSUS_BLOCK_MS;
+  if (serialCanPrintLine())
+    Serial.printf("[RX BAND] Обследование полос начато: кандидатов %d\n", (int)m);
+}
+
+static void bandCensusFinish() {
+  uint16_t bestHalf = 0;
+  uint32_t bestDist = 0xFFFFFFFFu;
+  int8_t   bestAvg  = 0;
+  for (uint8_t i = 0; i < bandCensusN; i++) {
+    if (bandCensusCnt[i] == 0) continue;
+    const int8_t avg = (int8_t)(bandCensusSum[i] / (int32_t)bandCensusCnt[i]);
+    if (avg > specJamThrDbm) continue;               // полоса не чистая по порогу Lua
+    const FreqBand& b = FREQ_BANDS[bandCensusOrder[i]];
+    const uint32_t d  = (workFreqHalfMhz > b.defHalfMhz) ? ((uint32_t)workFreqHalfMhz - b.defHalfMhz)
+                                                         : ((uint32_t)b.defHalfMhz - workFreqHalfMhz);
+    if (d < bestDist || (d == bestDist && avg < bestAvg)) {
+      bestDist = d;
+      bestHalf = b.defHalfMhz;
+      bestAvg  = avg;
+    }
+  }
+  bandCensusActive = false;
+  if (bestHalf) {
+    bandCensusTarget = bestHalf;
+    if (serialCanPrintLine())
+      Serial.printf("[RX BAND] Найдена чистая полоса: центр %u МГц, шум %d dBm (порог %d)\n",
+                    (unsigned)bestHalf, (int)bestAvg, (int)specJamThrDbm);
+  } else {
+    bandCensusBlockUntilMs = millis() + BAND_CENSUS_BLOCK_MS;
+    if (serialCanPrintLine())
+      Serial.println("[RX BAND] Чистых полос нет — TX должен уйти в LR");
+  }
+}
+
+static void bandCensusStepPoints(uint16_t restoreHalf, uint8_t points) {
+  const uint32_t t0 = micros();
+  for (uint8_t k = 0; k < points && bandCensusActive; k++) {
+    if (k && (uint32_t)(micros() - t0) > SPEC_PROBE_BUDGET_US) break;
+    const FreqBand& b = FREQ_BANDS[bandCensusOrder[bandCensusBand]];
+    const uint16_t lo = (uint16_t)(b.minHalfMhz + BAND_CENSUS_MARGIN_HM);
+    const uint16_t hi = (uint16_t)(b.maxHalfMhz - BAND_CENSUS_MARGIN_HM);
+    const uint16_t f  = (hi > lo)
+        ? (uint16_t)(lo + ((uint32_t)(hi - lo) * bandCensusPt) / (BAND_CENSUS_PTS - 1u))
+        : b.defHalfMhz;
+    radio.standby();
+    if (radio.setFrequency((uint32_t)f * 500000UL, true) == RADIOLIB_ERR_NONE) {
+      currentFreqHalfMhz = 0;
+      if (radio.startReceive() == RADIOLIB_ERR_NONE) {
+        delayMicroseconds(350);
+        const int32_t r = constrain((int)readInstantRssiDbm(), -115, 0);
+        bandCensusSum[bandCensusBand] += r;
+        bandCensusCnt[bandCensusBand]++;
+      }
+    }
+    if (++bandCensusPt >= BAND_CENSUS_PTS) {
+      bandCensusPt   = 0;
+      bandCensusBand++;
+      if (bandCensusBand >= bandCensusN) bandCensusFinish();
+    }
+  }
+  radio.standby();
+  currentFreqHalfMhz = 0;
+  setRadioFreqHalfMhz(restoreHalf, true); // возврат на сетку без калибровки
+  restartRx();
+  lastProbeEndMs = millis();
+}
+
 static void sendTelemNow(uint32_t txHopSeq) {
   if (specScanEnabled) specRecomputeBest(workFreqHalfMhz, afhScore);
 
@@ -404,6 +528,16 @@ static void sendTelemNow(uint32_t txHopSeq) {
   tp.maskGen      = afhProposalGen;
   tp.bestFreqHalf = (specScanEnabled && specBestHalf != 0) ? specBestHalf : 0;
   tp.recWidthMhz  = specRecWidth;
+  // Отчёт обследования полос: во время — THREAT_BAND_SCAN (TX держит LR),
+  // при найденной чистой полосе — её центр в bestFreqHalf + THREAT_BAND_OK
+  if (bandCensusActive) {
+    tp.flags |= THREAT_BAND_SCAN;
+  } else if (bandCensusTarget != 0) {
+    tp.bestFreqHalf = bandCensusTarget;
+    tp.recWidthMhz  = constrain(fhssWidthMhz, HOP_MIN_WIDTH_MHZ,
+                                FREQ_BANDS[freqBandIndex(bandCensusTarget)].maxHopWidthMhz);
+    tp.flags |= THREAT_BAND_OK;
+  }
   tp.rxLq         = currentLq;
   tp.rxMs         = (uint32_t)(millis() + (uint32_t)hsOffset);
 
@@ -503,6 +637,8 @@ void saveSettingsToNvs() {
   nvsPrefs.putUChar("osdMd",  osdModeCfg);
   nvsPrefs.putUChar("osdSw",  osdSwitchIdx);
   nvsPrefs.putUChar("profSw", profSwIdx);
+  nvsPrefs.putUChar("bndA",   bandAutoEnabled ? 1 : 0);
+  nvsPrefs.putUChar("jThr",   jamThrIdx);
   nvsPrefs.putString("bphr",  bindPhrase);
 }
 
@@ -531,6 +667,8 @@ void loadSettingsFromNvs() {
   osdModeCfg          = constrain(nvsPrefs.getUChar("osdMd", defOsd), OSD_MODE_OFF, OSD_MODE_2);
   osdSwitchIdx        = constrain(nvsPrefs.getUChar("osdSw", 0), 0, OSD_SW_MAX_IDX);
   profSwIdx           = constrain(nvsPrefs.getUChar("profSw", 0), 0, OSD_SW_MAX_IDX);
+  bandAutoEnabled     = (nvsPrefs.getUChar("bndA", 1) != 0);
+  jamThrIdx           = constrain(nvsPrefs.getUChar("jThr", JAM_THR_DEFAULT_IDX), 0, (uint8_t)(JAM_THR_COUNT - 1));
   const String sp     = nvsPrefs.getString("bphr", "");
   if (sp.length() >= PHRASE_MIN_LEN && sp.length() < BIND_PHRASE_LEN) {
     memcpy(bindPhrase, sp.c_str(), sp.length() + 1);
@@ -732,6 +870,7 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
     pkt.autoMode     = packAutoModeWithTlq(txTelemLq);
     pkt.osdCfg       = packOsdCfgByte();
     pkt.specStepIdx  = specStepIdx;
+    pkt.jamThrIdx    = (uint8_t)(jamThrIdx | (bandAutoEnabled ? 0x80u : 0u));
     pkt.txMs         = (uint32_t)now;
     memcpy(pkt.rcPayload, rcChannelsPacked, 22);
     pkt.actMaskGen   = txActiveGen;
@@ -774,6 +913,8 @@ void sendNextRcOrCtrlPacket(unsigned long now, bool isCtrl) {
   }
 }
 
+static unsigned long lastBandMigMs = 0;   // cooldown авто-миграции полосы
+
 static void evaluateTxAutoAdapt(const TelemPacket& tp, unsigned long now) {
   HopGrid g = buildHopGrid(workFreqHalfMhz, fhssWidthMhz);
   uint8_t blocked = 0;
@@ -802,8 +943,32 @@ static void evaluateTxAutoAdapt(const TelemPacket& tp, unsigned long now) {
 
   if (pendingConfigCmd) return;
 
+  // Авто-миграция полосы: RX досконально обследовал соседние полосы и сообщил
+  // о чистой — TX переносит всю FHSS-сетку на её центр (выбирается ближайшая)
+  if (bandAutoEnabled && (tp.flags & THREAT_BAND_OK) != 0 &&
+      tp.bestFreqHalf >= MIN_FREQ_HALF_MHZ && tp.bestFreqHalf <= MAX_FREQ_HALF_MHZ &&
+      bandEnabledForHalf(tp.bestFreqHalf) &&
+      freqBandIndex(tp.bestFreqHalf) != freqBandIndex(workFreqHalfMhz) &&
+      (now - lastBandMigMs >= AUTO_RETUNE_COOLDOWN_MS)) {
+    lastBandMigMs      = now;
+    const FreqBand& nb = FREQ_BANDS[freqBandIndex(tp.bestFreqHalf)];
+    pendingFreqHalfMhz = constrain(tp.bestFreqHalf, nb.minHalfMhz, nb.maxHalfMhz);
+    pendingHopWidthMhz = constrain(tp.recWidthMhz, HOP_MIN_WIDTH_MHZ, nb.maxHopWidthMhz);
+    pendingProfile     = workRfProfile;
+    pendingSyncFreqCnt = syncFreqCnt;
+    pendingConfigCmd   = true;
+    cmdSyncRepeats     = CMD_SYNC_REPEATS;
+    if (serialCanPrintLine())
+      Serial.printf("[TX BAND] Миграция в полосу %s: центр %u МГц, ширина %u МГц\n",
+                    nb.name, (unsigned)pendingFreqHalfMhz, (unsigned)pendingHopWidthMhz);
+    return;
+  }
+  // Пока RX обследует полосы — даунгрейд в LR откладывается:
+  // LR остаётся запасным вариантом, когда чистая полоса не найдена
+  const bool deferLr = bandAutoEnabled && ((tp.flags & THREAT_BAND_SCAN) != 0);
+
   if (autoLrMode != AUTO_LR_OFF) {
-    if (workRfProfile == PROF_FAST &&
+    if (workRfProfile == PROF_FAST && !deferLr &&
         (txBarrageHits >= 2 || (tp.flags & THREAT_BARRAGE)) &&
         (now - lastAutoLrMs >= AUTO_LR_COOLDOWN_MS)) {
       lastAutoLrMs       = now;
@@ -1243,6 +1408,16 @@ void handleRxPacketIrq() {
       specBandIdx   = 0xFF;   // перестроить карту спектра с новым шагом
       auxCfgChanged = true;
     }
+    // Порог зашумления и разрешение авто-миграции полос приходят из Lua TX
+    const uint8_t bc     = pkt.jamThrIdx;
+    const bool    newBandAuto = (bc & 0x80u) != 0;
+    const uint8_t newJamThr  = (uint8_t)(bc & 0x7Fu);
+    if (newBandAuto != bandAutoAllowed) { bandAutoAllowed = newBandAuto; auxCfgChanged = true; }
+    if (newJamThr < JAM_THR_COUNT && newJamThr != jamThrIdx) {
+      jamThrIdx     = newJamThr;
+      specJamThrDbm = JAM_THR_DBM[jamThrIdx];
+      auxCfgChanged = true;
+    }
 
     memcpy(rcChannelsPacked, pkt.rcPayload, 22);
     rxActiveOsdMode = (osdSwitchIdx == 0)
@@ -1291,6 +1466,7 @@ void handleRxPacketIrq() {
         afhActiveMask   = 0xFFFF;
         afhSchedGen     = 0;
         afhProposalMask = fullHopGridMask(workFreqHalfMhz, fhssWidthMhz);
+        bandCensusReset();   // сетка сменилась — отчёт обследования устарел
       }
       saveSettingsToNvs();
       auxCfgChanged = false;
@@ -1508,6 +1684,17 @@ void updateRxRadioLoop() {
       // готов к первому слоту TX (иначе теряется его первый пакет).
       const uint16_t nextHalf = selectHopHalf(hopSeq + 1u, workFreqHalfMhz, fhssWidthMhz,
                                               afhActiveMask, syncFreqCnt);
+      if (!specBarrage && bandCensusTarget) bandCensusReset();  // полоса очистилась — отчёт устарел
+      if (bandCensusActive) {
+        bandCensusStepPoints(nextHalf, 3);
+        return;
+      }
+      if (bandCensusTarget == 0 && bandAutoAllowed && rxSyncLocked && specBarrage &&
+          (long)(millis() - bandCensusBlockUntilMs) >= 0) {
+        bandCensusStart(workFreqHalfMhz);
+        bandCensusStepPoints(nextHalf, 3);
+        return;
+      }
       specProbeStep(nextHalf, (rxActiveOsdMode == OSD_MODE_2) ? 8 : 4);
       return;
     }

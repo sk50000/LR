@@ -135,7 +135,7 @@ static inline void sendCrsfDeviceInfo() {
   const char* magic = "ELRS";
   memcpy(&buf[idx], magic, 4); idx += 4;
   memset(&buf[idx], 0, 8);     idx += 8;
-  buf[idx++] = 17; // 17 параметров в Lua-меню (1..14 + Phr Char + Phrase Set + Prof Sw Ch)
+  buf[idx++] = 19; // 19 параметров (1..14 + Phr Char + Phrase Set + Prof Sw Ch + Jam Thr + Band Auto)
   buf[idx++] = 0;
   sendCrsfFrameToRadio(CRSF_TYPE_DEVICE_INFO, buf, idx);
 }
@@ -338,6 +338,30 @@ static inline void sendCrsfParamEntry(uint8_t paramId) {
       buf[idx++] = 0; buf[idx++] = OSD_SW_MAX_IDX; buf[idx++] = 0;
       appendStr("");
       break;
+    case 18: { // Критерий зашумления: порог RSSI (дБм), выше которого полоса/бин считается занятым
+      char thrNames[64];
+      size_t tl = 0;
+      thrNames[0] = '\0';
+      for (uint8_t i = 0; i < JAM_THR_COUNT && tl < sizeof(thrNames) - 8; i++) {
+        if (i) thrNames[tl++] = ';';
+        tl += (size_t)snprintf(thrNames + tl, sizeof(thrNames) - tl, "%d", (int)JAM_THR_DBM[i]);
+      }
+      buf[idx++] = CRSF_PARAM_TEXT_SEL;
+      appendStr("Jam Thr");
+      appendStr(thrNames);
+      buf[idx++] = (jamThrIdx < JAM_THR_COUNT) ? jamThrIdx : (uint8_t)JAM_THR_DEFAULT_IDX;
+      buf[idx++] = 0; buf[idx++] = (uint8_t)(JAM_THR_COUNT - 1); buf[idx++] = 0;
+      appendStr("dBm");
+      break;
+    }
+    case 19: // Авто-миграция FHSS в чистую полосу
+      buf[idx++] = CRSF_PARAM_TEXT_SEL;
+      appendStr("Band Auto");
+      appendStr("Off;On");
+      buf[idx++] = bandAutoEnabled ? 1 : 0;
+      buf[idx++] = 0; buf[idx++] = 1; buf[idx++] = 0;
+      appendStr("");
+      break;
     default:
       return;
   }
@@ -471,6 +495,16 @@ static inline void handleTxParamWrite(uint8_t paramId, uint16_t val) {
         s_phraseDraft[s_phraseDraftLen++] = PHRASE_CHARSET[val];
         s_phraseDraft[s_phraseDraftLen] = '\0';
       }
+      break;
+    case 18: // Критерий зашумления (порог RSSI для спектра и обследования полос)
+      jamThrIdx = (uint8_t)constrain((int)val, 0, (int)(JAM_THR_COUNT - 1));
+      saveSettingsToNvs();
+      Serial.printf("[TX CFG] Jam Thr: %d dBm\n", (int)JAM_THR_DBM[jamThrIdx]);
+      break;
+    case 19: // Авто-миграция FHSS в чистую полосу: вкл/выкл
+      bandAutoEnabled = (val != 0);
+      saveSettingsToNvs();
+      Serial.println(bandAutoEnabled ? "[TX CFG] Band Auto: On" : "[TX CFG] Band Auto: Off");
       break;
     case 17: // Выбор канала тумблера профиля РЧ
       profSwIdx      = (uint8_t)constrain((int)val, 0, (int)OSD_SW_MAX_IDX);

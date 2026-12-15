@@ -172,6 +172,11 @@ static inline uint8_t specStepUnitsFromIdx(uint8_t idx) {
   return units[(idx < SPEC_STEP_IDX_COUNT) ? idx : SPEC_STEP_DEFAULT_IDX];
 }
 
+// Критерий зашумленности (настраивается в Lua): бин/средний шум выше порога = занят
+static const int8_t JAM_THR_DBM[] = { -95, -90, -86, -82, -78, -74, -70, -66, -62 };
+#define JAM_THR_COUNT       (sizeof(JAM_THR_DBM) / sizeof(JAM_THR_DBM[0]))
+#define JAM_THR_DEFAULT_IDX 4       // -78 dBm
+
 #define AUTO_MODE_BIT_RETUNE     0x01
 #define AUTO_MODE_BIT_ALR_LATCH  0x02
 #define AUTO_MODE_BIT_ALR_BACK   0x04
@@ -274,6 +279,8 @@ static inline uint16_t bindFreqHalfMhzFor(uint16_t workHalfMhz) {
 #define THREAT_LOW_SNR        0x04
 #define THREAT_BARRAGE        0x08
 #define TELEM_FLAG_PHRASE_OK  0x10  // RX принял новую BIND-фразу (подтверждение миграции)
+#define THREAT_BAND_OK        0x20  // RX обследовал полосы: есть чистая (bestFreqHalf = её центр)
+#define THREAT_BAND_SCAN      0x40  // RX обследует другие полосы (TX держит даунгрейд в LR)
 
 #define TX_MIN_CHIP_DBM     (-9)
 #define TX_MAX_CHIP_DBM     (22)
@@ -381,6 +388,7 @@ struct __attribute__((packed)) CtrlPacket {
   uint8_t  autoMode;      // AUTO_MODE_BIT_* (Retune, AutoLR, SpecScan)
   uint8_t  osdCfg;        // bits 0..1: osdMode (0..2), bits 2..5: osdSwitchIdx (0..12)
   uint8_t  specStepIdx;   // шаг сканирования спектра (0..4: 0.25/0.5/1/2/4 МГц)
+  uint8_t  jamThrIdx;     // индекс порога зашумления (0..JAM_THR_COUNT-1); бит 0x80 = авто-миграция полос включена
   uint8_t  rcPayload[22];
   uint32_t txMs;
   uint8_t  actMaskGen;
@@ -422,7 +430,7 @@ static constexpr size_t TELEM_MIC_LEN = offsetof(TelemPacket, mic);
 
 static_assert(sizeof(BindPacket)   == 34, "BindPacket layout changed");
 static_assert(sizeof(FastRcPacket) == 47, "FastRcPacket layout changed");
-static_assert(sizeof(CtrlPacket)   == 88, "CtrlPacket layout changed");
+static_assert(sizeof(CtrlPacket)   == 89, "CtrlPacket layout changed");
 static_assert(sizeof(TelemPacket)  == 33, "TelemPacket layout changed");
 
 struct __attribute__((packed)) CrsfLinkStats {
@@ -481,6 +489,8 @@ extern bool     autoLrEngaged;
 extern uint8_t  osdModeCfg;
 extern uint8_t  osdSwitchIdx;
 extern uint8_t  profSwIdx;      // канал тумблера профиля РЧ (0 = выкл, 1..12 = CH5..CH16)
+extern bool     bandAutoEnabled; // авто-миграция FHSS в чистую полосу (Lua «Band Auto»)
+extern uint8_t  jamThrIdx;      // индекс порога зашумления (Lua «Jam Thr»)
 
 extern uint8_t  rcChannelsPacked[22];
 
