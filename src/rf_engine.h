@@ -738,7 +738,7 @@ static inline void osdDrawMode2(uint8_t osdFlags, uint8_t rxAutoMode, const uint
   xAxis[4 + COLS] = '\0';
   osdWriteIndented((uint8_t)(y0 + 4u), xAxis, 18);
 
-  // Строка 5: Сетка частот точно под c = 0, 6, 12 (на 300M: "   270   300  330")
+  // Строка 5: Сетка частот точно под c = 0, 6, 12 (на 315M: "   290   315  340")
   if (bMax >= 1000) {
     snprintf(raw, sizeof(raw), "  %4u %4u %4u", bMin, bMid, bMax);
   } else {

@@ -57,10 +57,10 @@ extern char bindPhrase[BIND_PHRASE_LEN];
 
 #define MIN_FREQ_HALF_MHZ     300
 #define MAX_FREQ_HALF_MHZ     5000
-#define DEFAULT_FREQ_HALF_MHZ 1000
+#define DEFAULT_FREQ_HALF_MHZ 630    // 315 МГц — центр полосы 315M (рабочая частота по умолчанию)
 
 #define BAND_ENABLE_150M 0
-#define BAND_ENABLE_300M 1
+#define BAND_ENABLE_315M 1
 #define BAND_ENABLE_500M 1
 #define BAND_ENABLE_700M 0
 #define BAND_ENABLE_900M 1
@@ -76,7 +76,7 @@ struct FreqBand {
 };
 static const FreqBand FREQ_BANDS[] = {
   { "150M",  300,  340,  300,   8, BAND_ENABLE_150M },
-  { "300M",  540,  660,  600,  16, BAND_ENABLE_300M },
+  { "315M",  580,  680,  630,  16, BAND_ENABLE_315M },
   { "500M",  920, 1080, 1000,  25, BAND_ENABLE_500M },
   { "700M", 1300, 1500, 1400,  30, BAND_ENABLE_700M },
   { "900M", 1660, 1920, 1800,  40, BAND_ENABLE_900M },
@@ -84,7 +84,7 @@ static const FreqBand FREQ_BANDS[] = {
 };
 #define NUM_FREQ_BANDS (sizeof(FREQ_BANDS) / sizeof(FREQ_BANDS[0]))
 
-static_assert(BAND_ENABLE_150M || BAND_ENABLE_300M || BAND_ENABLE_500M ||
+static_assert(BAND_ENABLE_150M || BAND_ENABLE_315M || BAND_ENABLE_500M ||
               BAND_ENABLE_700M || BAND_ENABLE_900M || BAND_ENABLE_2G4,
               "At least one frequency band must be enabled");
 
@@ -243,7 +243,9 @@ static inline uint8_t evalProfileSwFromRc(const uint8_t rc[22], uint8_t swIdx) {
   return PROF_SW_AUTO;
 }
 
-#define BIND_FREQ_LF_HALF_MHZ 1008
+// Единственная частота BIND: 314 МГц (628 half-MHz), внутри полосы 315M.
+// HF-BIND (2.4G) отключён, т.к. BAND_ENABLE_2G4 = 0 — привязка только на 314 МГц.
+#define BIND_FREQ_LF_HALF_MHZ 628
 #define BIND_FREQ_HF_HALF_MHZ 4800
 
 static inline uint16_t bindFreqHalfMhzFor(uint16_t workHalfMhz) {
