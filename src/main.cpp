@@ -1931,6 +1931,17 @@ void setup() {
   cfg.preambleLength  = 8;
 
   int state = radio.begin(cfg);
+  // -706/-707 — типичная причина по документации RadioLib: на плате XTAL-кварц,
+  // а прошивка подаёт напряжение TCXO на DIO3 (и наоборот). Повтор с отключённым
+  // напряжением делает прошивку совместимой с обоими вариантами модулей.
+  if (state == RADIOLIB_ERR_SPI_CMD_FAILED || state == RADIOLIB_ERR_SPI_CMD_INVALID) {
+    if (serialCanPrintLine())
+      Serial.printf("[RADIO] begin код %d — повтор как XTAL (tcxoVoltage=None)\n", state);
+    radio.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
+    state = radio.begin(cfg);
+    if (state == RADIOLIB_ERR_NONE && serialCanPrintLine())
+      Serial.println("[RADIO] Модуль XTAL обнаружен — tcxoVoltage=None закреплён до перезагрузки");
+  }
   if (state != RADIOLIB_ERR_NONE) {
     Serial.printf("[RADIO] Ошибка инициализации LR2021: код %d\n", state);
   } else {
