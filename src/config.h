@@ -59,11 +59,14 @@ extern char bindPhrase[BIND_PHRASE_LEN];
 #define MAX_FREQ_HALF_MHZ     5000
 #define DEFAULT_FREQ_HALF_MHZ 630    // 315 МГц — центр полосы 315M (рабочая частота по умолчанию)
 
+// Включена только полоса 315M: все передачи (RC/CTRL/телеметрия/BIND/зонды спектра)
+// идут исключительно в ней; сохранённые в NVS частоты других полос отбраковываются
+// при старте с откатом на дефолт 315 МГц
 #define BAND_ENABLE_150M 0
 #define BAND_ENABLE_315M 1
-#define BAND_ENABLE_500M 1
+#define BAND_ENABLE_500M 0
 #define BAND_ENABLE_700M 0
-#define BAND_ENABLE_900M 1
+#define BAND_ENABLE_900M 0
 #define BAND_ENABLE_2G4  0
 
 struct FreqBand {
@@ -226,10 +229,10 @@ static inline uint8_t evalOsdModeFromRc(const uint8_t rc[22], uint8_t swIdx, uin
 }
 
 // Переключение РЧ-профиля тумблером пульта (3 позиции на CH5..CH16):
-// верх (<650) -> жёстко Fast 55, середина (650..1350) -> жёстко LR 250k/SF7,
-// низ (>1350) -> Auto (старт с Fast 55, авто-даунгрейд в LR при глушении и возврат)
+// верх (<650) -> жёстко Fast 50, середина (650..1350) -> жёстко LR 250k/SF7,
+// низ (>1350) -> Auto (старт с Fast 50, авто-даунгрейд в LR при глушении и возврат)
 enum ProfSwPos : uint8_t {
-  PROF_SW_F55  = 0,
+  PROF_SW_F50  = 0,
   PROF_SW_LR   = 1,
   PROF_SW_AUTO = 2
 };
@@ -238,7 +241,7 @@ static inline uint8_t evalProfileSwFromRc(const uint8_t rc[22], uint8_t swIdx) {
   if (swIdx == 0 || swIdx > OSD_SW_MAX_IDX) return 0xFF;
   const uint16_t v = unpackCrsfChannel(rc, (uint8_t)(swIdx + 3)); // swIdx 1 -> CH5 (индекс 4)
   if (v == 0) return 0xFF;
-  if (v < 650)   return PROF_SW_F55;
+  if (v < 650)   return PROF_SW_F50;
   if (v <= 1350) return PROF_SW_LR;
   return PROF_SW_AUTO;
 }
@@ -254,7 +257,7 @@ static inline uint16_t bindFreqHalfMhzFor(uint16_t workHalfMhz) {
                                                               : BIND_FREQ_LF_HALF_MHZ;
 }
 
-#define TX_INTERVAL_FAST_MS   18UL
+#define TX_INTERVAL_FAST_MS   20UL
 #define TX_INTERVAL_LR_MS     48UL
 #define CTRL_INTERVAL_MS      150UL
 #define TX_TIMEOUT_MS         80UL
@@ -281,8 +284,7 @@ static inline uint16_t bindFreqHalfMhzFor(uint16_t workHalfMhz) {
 #define THREAT_LOW_SNR        0x04
 #define THREAT_BARRAGE        0x08
 #define TELEM_FLAG_PHRASE_OK  0x10  // RX принял новую BIND-фразу (подтверждение миграции)
-#define THREAT_BAND_OK        0x20  // RX обследовал полосы: есть чистая (bestFreqHalf = её центр)
-#define THREAT_BAND_SCAN      0x40  // RX обследует другие полосы (TX держит даунгрейд в LR)
+#define THREAT_BAND_OK        0x20  // RX нашёл чистый под-диапазон (bestFreqHalf = его центр)
 
 #define TX_MIN_CHIP_DBM     (-9)
 #define TX_MAX_CHIP_DBM     (22)
@@ -341,7 +343,7 @@ static const Module::RfSwitchMode_t rfswitch_table[] = {
 static inline uint8_t makePktHdr(uint8_t kind) { return (kind & PKT_KIND_MASK); }
 
 enum RfProfile : uint8_t { PROF_FAST = 0, PROF_LR = 1 };
-static inline const char* profileName(RfProfile p) { return (p == PROF_LR) ? "LR20" : "F55"; }
+static inline const char* profileName(RfProfile p) { return (p == PROF_LR) ? "LR20" : "F50"; }
 
 #define CRYPTO_KEY_LEN   16
 #define CRYPTO_TAG_LEN   8

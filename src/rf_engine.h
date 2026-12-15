@@ -34,9 +34,12 @@ inline float readInstantRssiDbm() { return readInstantRssiImpl(radio, 0); }
 static inline uint32_t halfMhzToHz(uint16_t halfMhz) { return (uint32_t)halfMhz * 500000UL; }
 static inline uint32_t profileBandwidthHz(RfProfile prof) { return (prof == PROF_LR) ? 250000UL : 500000UL; }
 static inline uint8_t  profileSpreadingFactor(RfProfile prof) { return (prof == PROF_LR) ? 7 : 6; }
+// Знаменатель CR (4/N): Fast — 4/7 против 4/5 (+~1 дБ помехоустойчивости, airtime 47B ~18 мс
+// влезает в слот 20 мс); LR — остаётся 4/5, т.к. 4/7 дал бы ~60 мс airtime > слота 48 мс
+static inline uint8_t  profileCodingRate(RfProfile prof) { return (prof == PROF_LR) ? 5 : 7; }
 
 static inline uint32_t getPacketAirMs(size_t pktBytes) {
-  if (!radioOk) return (currentRfProfile == PROF_LR) ? 58UL : 17UL;
+  if (!radioOk) return (currentRfProfile == PROF_LR) ? 58UL : 19UL;
   return (radio.getTimeOnAir((uint16_t)pktBytes) + 999UL) / 1000UL;
 }
 
@@ -400,7 +403,7 @@ static uint16_t specBestHalf  = 0;
 static uint8_t  specRecWidth  = DEFAULT_HOP_WIDTH_MHZ;
 static bool     specBarrage   = false;
 static int8_t   specJamThrDbm = JAM_THR_DBM[JAM_THR_DEFAULT_IDX]; // критерий зашумления (из Lua через CTRL)
-static bool     bandAutoAllowed = true;  // разрешён ли RX Census других полос (бит 0x80 CTRL)
+static bool     bandAutoAllowed = true;  // разрешена ли RX автомиграция внутри полосы (бит 0x80 CTRL)
 
 static inline void specInitIfNeeded(uint16_t workHalf) {
   const uint8_t bIdx = freqBandIndex(workHalf);
@@ -537,6 +540,56 @@ static inline void specRecomputeBest(uint16_t workHalf, const uint8_t afhScore[H
   specBestHalf = centerHalf;
   specRecWidth = recW;
   specBarrage  = ((uint32_t)noisyBins * 100u >= (uint32_t)specCount * 65u) || (bestAvg > specJamThrDbm);
+}
+
+// Автомиграция внутри полосы: по спектрокарте найти ближайший чистый под-диапазон
+// в пределах текущей полосы (окно = текущая ширина FHSS). Кандидаты обходятся
+// наружу от текущей позиции шагом в половину окна; критерий чистоты — среднее
+// в окне и пик не выше порога Lua «Jam Thr» (+8 dB запас на пик). Минимальный
+// перенос — половина окна (в half-MHz численно равна ширине).
+// Возвращает центр в half-MHz или 0, если чистого под-диапазона нет.
+static uint16_t specFindNearestCleanCenter(uint16_t workHalf, const uint8_t afhScore[HOP_MAX_CHANNELS]) {
+  specInitIfNeeded(workHalf);
+  if (specCount < 3) return 0;
+  const FreqBand& band = FREQ_BANDS[specBandIdx];
+  const uint32_t stepK = (uint32_t)specStepU * 250u;
+  const uint16_t winBins = (uint16_t)((fhssWidthMhz * 2000u + stepK - 1u) / stepK + 1u);
+  if (winBins < 2u || (uint32_t)winBins + 1u > (uint32_t)specCount) return 0;
+
+  HopGrid g = buildHopGrid(workHalf, fhssWidthMhz);
+  static int8_t eff[SPEC_MAX_BINS];
+  for (uint16_t i = 0; i < specCount; i++) eff[i] = specEffectiveNoiseDbm(i, g, afhScore);
+
+  const int32_t maxStart = (int32_t)specCount - (int32_t)winBins;
+  int32_t curStart = (int32_t)specHalfToBin(workHalf) - (int32_t)(winBins / 2u);
+  if (curStart < 0) curStart = 0;
+  if (curStart > maxStart) curStart = maxStart;
+  const int32_t stepBins = (winBins > 2u) ? (int32_t)(winBins / 2u) : 1;
+  const int32_t minMove  = (int32_t)fhssWidthMhz;  // половина окна в half-MHz
+
+  const int32_t limUp = maxStart - curStart;
+  const int32_t lim   = (limUp > curStart) ? limUp : curStart;
+  for (int32_t off = stepBins; off <= lim + stepBins; off += stepBins) {
+    for (uint8_t sgn = 0; sgn < 2; sgn++) {
+      const int32_t s = (sgn == 0) ? (curStart + off) : (curStart - off);
+      if (s < 0 || s > maxStart) continue;
+      uint16_t cHalf = (uint16_t)(specBinToKhz((uint16_t)s + (uint16_t)(winBins / 2u)) / 500u) & ~1u;
+      const int32_t diff = (int32_t)cHalf - (int32_t)workHalf;
+      if ((diff < 0 ? -diff : diff) < minMove) continue;
+      int    sum = 0;
+      int8_t pk  = -128;
+      for (uint16_t k = 0; k < winBins; k++) {
+        const int v = eff[(uint16_t)s + k];
+        sum += v;
+        if (v > pk) pk = (int8_t)v;
+      }
+      if (sum / (int)winBins > (int)specJamThrDbm || (int)pk > (int)specJamThrDbm + 8) continue;
+      if (cHalf < band.minHalfMhz) cHalf = band.minHalfMhz;
+      if (cHalf > band.maxHalfMhz) cHalf = band.maxHalfMhz;
+      return cHalf;
+    }
+  }
+  return 0;
 }
 
 // Вывод строки с отступом слева OSD_MARGIN_X и выравниванием по ширине блока

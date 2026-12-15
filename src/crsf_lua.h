@@ -169,7 +169,7 @@ static inline void sendCrsfParamEntry(uint8_t paramId) {
     case 1:
       buf[idx++] = CRSF_PARAM_TEXT_SEL;
       appendStr("RF Profile");
-      appendStr("Fast 55Hz;LR 250k/SF7");
+      appendStr("Fast 50Hz;LR 250k/SF7");
       buf[idx++] = (uint8_t)(pendingConfigCmd ? pendingProfile : workRfProfile);
       buf[idx++] = 0; buf[idx++] = 1; buf[idx++] = 0;
       appendStr("");
@@ -330,7 +330,7 @@ static inline void sendCrsfParamEntry(uint8_t paramId) {
       appendStr(st);
       break;
     }
-    case 17: // Тумблер профиля РЧ: Off или CH5..CH16 (3 позиции: F55 / LR / Auto)
+    case 17: // Тумблер профиля РЧ: Off или CH5..CH16 (3 позиции: F50 / LR / Auto)
       buf[idx++] = CRSF_PARAM_TEXT_SEL;
       appendStr("Prof Sw Ch");
       appendStr("Off;5;6;7;8;9;10;11;12;13;14;15;16");
@@ -354,7 +354,7 @@ static inline void sendCrsfParamEntry(uint8_t paramId) {
       appendStr("dBm");
       break;
     }
-    case 19: // Авто-миграция FHSS в чистую полосу
+    case 19: // Автомиграция FHSS в чистый под-диапазон (в пределах полосы)
       buf[idx++] = CRSF_PARAM_TEXT_SEL;
       appendStr("Band Auto");
       appendStr("Off;On");
@@ -496,12 +496,12 @@ static inline void handleTxParamWrite(uint8_t paramId, uint16_t val) {
         s_phraseDraft[s_phraseDraftLen] = '\0';
       }
       break;
-    case 18: // Критерий зашумления (порог RSSI для спектра и обследования полос)
+    case 18: // Критерий зашумления (порог RSSI для спектра и автомиграции)
       jamThrIdx = (uint8_t)constrain((int)val, 0, (int)(JAM_THR_COUNT - 1));
       saveSettingsToNvs();
       Serial.printf("[TX CFG] Jam Thr: %d dBm\n", (int)JAM_THR_DBM[jamThrIdx]);
       break;
-    case 19: // Авто-миграция FHSS в чистую полосу: вкл/выкл
+    case 19: // Автомиграция FHSS в чистый под-диапазон: вкл/выкл
       bandAutoEnabled = (val != 0);
       saveSettingsToNvs();
       Serial.println(bandAutoEnabled ? "[TX CFG] Band Auto: On" : "[TX CFG] Band Auto: Off");
